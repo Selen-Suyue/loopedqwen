@@ -10,6 +10,7 @@ the hot forward path has zero dynamic indexing and is 100% compatible with
 """
 from __future__ import annotations
 
+import contextlib
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -17,6 +18,90 @@ from torch import nn
 
 
 from .loop_guards import rms_match_fp32
+
+
+_NON_TEXT_TOWER_TOKENS = ("vision", "visual", "audio", "image", "video")
+_QUANT_IGNORE_ATTRS = ("ignored_layers", "ignore", "exclude_modules", "modules_to_not_convert")
+
+
+@contextlib.contextmanager
+def loop_quant_ignored_layers(vllm_config: object, layer_idx: int, extra_prefix: str):
+    """Temporarily extend ``vllm_config.quant_config`` exclusion lists so extra
+    loop-pass decoder layers (``extra_prefix``) inherit pass-0 layer
+    ``layer_idx``'s quantization exclusions (e.g. ``modules_to_not_convert``
+    for ``shared_expert.*`` on FP8 block-quantized checkpoints at ``TP > 1``).
+
+    Handles ``ignored_layers``, ``ignore``, ``exclude_modules``, and
+    ``modules_to_not_convert`` across vLLM quant configs, supports both
+    sub-module and whole-layer exclusions, skips non-text vision/audio towers,
+    mutates ``list``/``set`` containers in place, and restores them identically
+    in ``finally``.
+    """
+    quant_config = getattr(vllm_config, "quant_config", None)
+    if quant_config is None:
+        yield
+        return
+
+    lid = int(layer_idx)
+    dot_marker = f".layers.{lid}."
+    dot_whole = f".layers.{lid}"
+    head_marker = f"layers.{lid}."
+    head_whole = f"layers.{lid}"
+
+    restores = []
+    try:
+        for attr in _QUANT_IGNORE_ATTRS:
+            ignored = getattr(quant_config, attr, None)
+            if not ignored:
+                continue
+            saved = list(ignored)
+            existing = set(saved)
+            extra: List[str] = []
+            for entry in saved:
+                if not isinstance(entry, str) or entry == extra_prefix or entry.startswith(extra_prefix + "."):
+                    continue
+                if dot_marker in entry:
+                    head, suffix = entry.split(dot_marker, 1)
+                    if any(tok in head.lower() for tok in _NON_TEXT_TOWER_TOKENS):
+                        continue
+                    cand = f"{extra_prefix}.{suffix}"
+                elif entry.endswith(dot_whole):
+                    head = entry[: -len(dot_whole)]
+                    if any(tok in head.lower() for tok in _NON_TEXT_TOWER_TOKENS):
+                        continue
+                    cand = extra_prefix
+                elif entry.startswith(head_marker):
+                    cand = f"{extra_prefix}.{entry[len(head_marker):]}"
+                elif entry == head_whole:
+                    cand = extra_prefix
+                else:
+                    continue
+                if cand not in existing:
+                    existing.add(cand)
+                    extra.append(cand)
+
+            if not extra:
+                continue
+
+            if isinstance(ignored, list):
+                ignored.extend(extra)
+                restores.append(("list", ignored, saved))
+            elif isinstance(ignored, set):
+                ignored.update(extra)
+                restores.append(("set", ignored, saved))
+            else:
+                setattr(quant_config, attr, tuple(saved) + tuple(extra))
+                restores.append(("attr", attr, ignored))
+        yield
+    finally:
+        for kind, target, saved in reversed(restores):
+            if kind == "list":
+                target[:] = saved
+            elif kind == "set":
+                target.clear()
+                target.update(saved)
+            else:
+                setattr(quant_config, target, saved)
 
 
 def _clamp_slot(idx: int, n_slots: int, max_slot: Optional[int] = None) -> int:

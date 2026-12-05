@@ -654,7 +654,43 @@ def test_sliced_lora_linear_fused_addmm_parity_and_ptr_invariance() -> None:
     assert torch.equal(r0_mod(x_p), yp_base)
 
 
+def test_loop_quant_ignored_layers_propagation():
+    """Extra loop-pass layers inherit pass-0 modules_to_not_convert across CausalLM & ConditionalGeneration."""
+    from types import SimpleNamespace
+    from vllm_looped_qwen38.layers import loop_quant_ignored_layers
+
+    orig_list = [
+        "model.language_model.layers.16.mlp.shared_expert.down_proj",
+        "model.language_model.layers.17.mlp.shared_expert.down_proj",
+        "layers.16.mlp.shared_expert_gate",
+        "model.language_model.layers.16",
+        "vision_model.encoder.layers.16.self_attn.q_proj",
+    ]
+    qcfg = SimpleNamespace(ignored_layers=orig_list, exclude_modules=["model.layers.16.mlp.gate"])
+    vcfg = SimpleNamespace(quant_config=qcfg)
+
+    for extra_prefix in ("model.loop_pass_a.layers.16", "language_model.loop_pass_a.layers.16"):
+        with loop_quant_ignored_layers(vcfg, 16, extra_prefix):
+            assert qcfg.ignored_layers is orig_list
+            assert f"{extra_prefix}.mlp.shared_expert.down_proj" in orig_list
+            assert f"{extra_prefix}.mlp.shared_expert_gate" in orig_list
+            assert extra_prefix in orig_list
+            assert f"{extra_prefix}.self_attn.q_proj" not in orig_list
+            assert f"{extra_prefix}.mlp.gate" in qcfg.exclude_modules
+            assert len(orig_list) == 8
+        assert qcfg.ignored_layers is orig_list and len(orig_list) == 5
+        assert len(qcfg.exclude_modules) == 1
+
+    try:
+        with loop_quant_ignored_layers(vcfg, 16, "language_model.loop_pass_b.layers.16"):
+            raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+    assert len(orig_list) == 5 and len(qcfg.exclude_modules) == 1
+
+
 if __name__ == "__main__":
     test_vllm_flash_plugin_end_to_end()
     test_sliced_lora_linear_fused_addmm_parity_and_ptr_invariance()
+    test_loop_quant_ignored_layers_propagation()
     print("PASS: vLLM PyTorch LoopedQwen4Exp (including Round 2 invariants & fused addmm LoRA)")

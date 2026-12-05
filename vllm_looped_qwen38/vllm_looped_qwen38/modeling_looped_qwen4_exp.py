@@ -43,6 +43,7 @@ from .layers import (
     SlicedLoRALinear,
     _clamp_slot,
     fold_lora_pair,
+    loop_quant_ignored_layers,
     rms_match,
     zero_loop_modules,
 )
@@ -499,7 +500,8 @@ def _build_qwen4_loop_classes(
                             kwargs["layer_type"] = self.config.layer_types[lid]
                         if "topk_indices_buffer" in layer_sig.parameters:
                             kwargs["topk_indices_buffer"] = getattr(self, "topk_indices_buffer", None)
-                        extra_layer = DecoderLayerCls(**kwargs)
+                        with loop_quant_ignored_layers(vllm_config, lid, extra_prefix):
+                            extra_layer = DecoderLayerCls(**kwargs)
                         _share_qwen4_layer_base_modules(extra_layer, self.layers[lid])
                         pass_layers.append(extra_layer)
                         pass_mixers.append(

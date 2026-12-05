@@ -57,6 +57,7 @@ from .layers import (
     PreFoldedWorkspaceEntry,
     SlicedLoRALinear,
     fold_lora_pair,
+    loop_quant_ignored_layers,
     rms_match,
     zero_loop_modules,
 )
@@ -823,11 +824,12 @@ class LoopedQwen3_5Model(Qwen3_5Model):
                 for i in range(ce - cs):
                     lid = cs + i
                     extra_prefix = f"{prefix}.loop_pass_{pass_tag}.layers.{lid}"
-                    extra_layer = Qwen3_5DecoderLayer(
-                        vllm_config,
-                        layer_type=self.config.layer_types[lid],
-                        prefix=extra_prefix,
-                    )
+                    with loop_quant_ignored_layers(vllm_config, lid, extra_prefix):
+                        extra_layer = Qwen3_5DecoderLayer(
+                            vllm_config,
+                            layer_type=self.config.layer_types[lid],
+                            prefix=extra_prefix,
+                        )
                     _share_layer_base_modules(extra_layer, self.layers[lid])
                     pass_layers.append(extra_layer)
                     pass_mixers.append(PreFoldedCrossPassMixer(hidden, self.loop_cfg.mixer_rank))
