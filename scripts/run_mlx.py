@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -33,16 +34,20 @@ VARIANT_FILES = {
 }
 
 
+def _abs_no_resolve(p: Path) -> Path:
+    return Path(os.path.abspath(os.path.expanduser(str(p))))
+
+
 def _resolve_adapter(ckpt: Optional[str], variant: str, repo_id: str) -> tuple[Path, Optional[Path]]:
     if ckpt:
-        p = Path(ckpt).expanduser().resolve()
+        p = _abs_no_resolve(Path(ckpt))
         mp = p.with_suffix(".json")
         return p, (mp if mp.is_file() else None)
     from huggingface_hub import hf_hub_download
 
     ckpt_rel, meta_rel = VARIANT_FILES[variant]
-    local_ckpt = Path(hf_hub_download(repo_id=repo_id, filename=ckpt_rel)).resolve()
-    local_meta = Path(hf_hub_download(repo_id=repo_id, filename=meta_rel)).resolve()
+    local_ckpt = _abs_no_resolve(Path(hf_hub_download(repo_id=repo_id, filename=ckpt_rel)))
+    local_meta = _abs_no_resolve(Path(hf_hub_download(repo_id=repo_id, filename=meta_rel)))
     return local_ckpt, local_meta
 
 

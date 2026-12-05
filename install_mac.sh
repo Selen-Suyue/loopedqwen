@@ -164,13 +164,26 @@ else
     "https://raw.githubusercontent.com/${GITHUB_REPO}/main/scripts/export_mlx_serve_pack.py"
 fi
 
-SYS_PY="$(command -v python3 || echo /usr/bin/python3)"
+# Find a non-stub python3 (avoid triggering macOS Xcode CLT GUI popup on /usr/bin/python3)
+SYS_PY=""
+for _cand_py in \
+  "$INSTALL_ROOT/mlx-venv/bin/python" \
+  "/opt/homebrew/bin/python3" \
+  "/usr/local/bin/python3" \
+  "$(command -v python3 || true)"; do
+  if [[ -n "$_cand_py" && -x "$_cand_py" ]]; then
+    if [[ "$_cand_py" != "/usr/bin/python3" ]] || xcode-select -p >/dev/null 2>&1; then
+      SYS_PY="$_cand_py"
+      break
+    fi
+  fi
+done
 PROBE_ARGS=(--probe-local)
 if [[ -n "$BITS_CHOICE" ]]; then
   PROBE_ARGS+=(--bits "$BITS_CHOICE")
 fi
 EXISTING_LOCAL_BASE=""
-if [[ "$BASE_MODEL" == "auto" ]]; then
+if [[ "$BASE_MODEL" == "auto" && -n "$SYS_PY" ]]; then
   EXISTING_LOCAL_BASE="$("$SYS_PY" "$EXPORT_SCRIPT" "${PROBE_ARGS[@]}" 2>/dev/null || true)"
 fi
 
@@ -268,21 +281,34 @@ if [[ "$BACKEND" == "python" ]]; then
 
   echo "==> [2/3] Setting up isolated MLX Python environment ($INSTALL_ROOT/mlx-venv)..."
   if [[ ! -x "$INSTALL_ROOT/mlx-venv/bin/python" ]]; then
-    "$SYS_PY" -m venv "$INSTALL_ROOT/mlx-venv"
-    "$INSTALL_ROOT/mlx-venv/bin/pip" install --upgrade pip
+    if ! command -v uv >/dev/null 2>&1 && [[ -z "$SYS_PY" ]]; then
+      echo "    Installing standalone uv (avoids Xcode CLT popup on fresh Macs)..."
+      curl -LsSf https://astral.sh/uv/install.sh | sh
+      export PATH="$HOME/.local/bin:$PATH"
+    fi
+    if command -v uv >/dev/null 2>&1; then
+      uv venv --python 3.12 "$INSTALL_ROOT/mlx-venv"
+    else
+      "$SYS_PY" -m venv "$INSTALL_ROOT/mlx-venv"
+      "$INSTALL_ROOT/mlx-venv/bin/pip" install --upgrade pip
+    fi
   fi
-  "$INSTALL_ROOT/mlx-venv/bin/pip" install --upgrade \
-    "mlx>=0.32.0" "mlx-lm>=0.31.0" "huggingface_hub>=0.24.0" hf_transfer safetensors transformers numpy
+  if command -v uv >/dev/null 2>&1; then
+    uv pip install --python "$INSTALL_ROOT/mlx-venv/bin/python" \
+      "mlx>=0.32.0" "mlx-lm>=0.31.0" "huggingface_hub>=0.24.0" hf_transfer safetensors "transformers>=4.55.0,<5.26" numpy
+  else
+    "$INSTALL_ROOT/mlx-venv/bin/pip" install --upgrade \
+      "mlx>=0.32.0" "mlx-lm>=0.31.0" "huggingface_hub>=0.24.0" hf_transfer safetensors "transformers>=4.55.0,<5.26" numpy
+  fi
 
   CHOSEN_MODEL="$BASE_MODEL"
   if [[ "$CHOSEN_MODEL" == "auto" ]]; then
     CHOSEN_MODEL="${EXISTING_LOCAL_BASE:-$DEFAULT_HF_BASE}"
   fi
 
-  CKPT_ARG=()
+  CACHED_CKPT=""
   if [[ "$SKIP_MODELS" == "0" ]]; then
     fetch_adapter_files
-    CKPT_ARG=(--checkpoint "$CACHED_CKPT")
   fi
 
   LAUNCHER_PY="$INSTALL_ROOT/bin/looped-qwen-mlx"
@@ -290,13 +316,18 @@ if [[ "$BACKEND" == "python" ]]; then
 #!/usr/bin/env bash
 set -euo pipefail
 export HF_HUB_ENABLE_HF_TRANSFER=1
-exec "$INSTALL_ROOT/mlx-venv/bin/python" "$SRC_DIR/scripts/run_mlx.py" \\
-  --model "$CHOSEN_MODEL" \\
-  ${CKPT_ARG[*]:-} \\
-  --passes "$NUM_PASSES" \\
-  --omega "$CD_OMEGA" \\
-  $([[ "$NO_MTP" == "1" ]] && echo "--no-mtp") \\
-  "\$@"
+ARGS=(
+  --model "$CHOSEN_MODEL"
+  --passes "$NUM_PASSES"
+  --omega "$CD_OMEGA"
+)
+if [[ -n "$CACHED_CKPT" && -f "$CACHED_CKPT" ]]; then
+  ARGS+=(--checkpoint "$CACHED_CKPT")
+fi
+if [[ "$NO_MTP" == "1" ]]; then
+  ARGS+=(--no-mtp)
+fi
+exec "$INSTALL_ROOT/mlx-venv/bin/python" "$SRC_DIR/scripts/run_mlx.py" "\${ARGS[@]}" "\$@"
 EOF
   chmod +x "$LAUNCHER_PY"
   ln -sf "$LAUNCHER_PY" "$HOME/.local/bin/looped-qwen-mlx"
@@ -436,6 +467,19 @@ fi
 
 xattr -d com.apple.quarantine "$DYLIB_SRC" 2>/dev/null || true
 
+# Ensure a working python3 exists for JSON config & pack export (bootstrap standalone uv on fresh Macs without Xcode CLT)
+if [[ -z "$SYS_PY" ]]; then
+  if ! command -v uv >/dev/null 2>&1; then
+    echo "==> Installing standalone uv (avoids Xcode CLT popup on fresh Macs)..."
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+    export PATH="$HOME/.local/bin:$PATH"
+  fi
+  if [[ ! -x "$INSTALL_ROOT/mlx-venv/bin/python" ]]; then
+    uv venv --python 3.12 "$INSTALL_ROOT/mlx-venv"
+  fi
+  SYS_PY="$INSTALL_ROOT/mlx-venv/bin/python"
+fi
+
 "$SYS_PY" - "$HOME/.mlx-serve/plugins.json" <<'PY'
 import json, sys
 from pathlib import Path
@@ -510,7 +554,7 @@ MLX_BIN="$MLX_SERVE_BIN"
 MLX_LIB="$MLX_SERVE_LIB_DIR"
 
 MODE="serve"
-AUTO_BROWSER="\${LOOPED_QWEN_OPEN_BROWSER:-1}"
+AUTO_BROWSER="\${LOOPED_QWEN_OPEN_BROWSER:-$OPEN_BROWSER}"
 EXTRA=()
 while [[ \$# -gt 0 ]]; do
   case "\$1" in
@@ -530,14 +574,14 @@ done
 
 [[ -n "\$PASSES" ]] && export LOOPED_QWEN38_NUM_PASSES="\$PASSES"
 [[ -n "\$OMEGA" ]] && export LOOPED_QWEN38_CD_OMEGA="\$OMEGA"
-[[ -n "\$CTX_SIZE" ]] && EXTRA=(--ctx-size "\$CTX_SIZE" "\${EXTRA[@]+\${EXTRA[@]}}")
-[[ -n "\$KV_QUANT" ]] && EXTRA=(--kv-quant "\$KV_QUANT" "\${EXTRA[@]+\${EXTRA[@]}}")
+[[ -n "\$CTX_SIZE" ]] && EXTRA=(--ctx-size "\$CTX_SIZE" \${EXTRA[@]+"\${EXTRA[@]}"})
+[[ -n "\$KV_QUANT" ]] && EXTRA=(--kv-quant "\$KV_QUANT" \${EXTRA[@]+"\${EXTRA[@]}"})
 if [[ -n "\$MLX_LIB" ]]; then
   export DYLD_LIBRARY_PATH="\$MLX_LIB\${DYLD_LIBRARY_PATH:+:\$DYLD_LIBRARY_PATH}"
 fi
 
 if [[ "\$MODE" == "chat" ]]; then
-  exec "\$MLX_BIN" run "\$PACK_DIR" "\${EXTRA[@]+\${EXTRA[@]}}"
+  exec "\$MLX_BIN" run "\$PACK_DIR" \${EXTRA[@]+"\${EXTRA[@]}"}
 else
   UI_HOST="\$HOST"
   [[ "\$UI_HOST" == "0.0.0.0" ]] && UI_HOST="127.0.0.1"
@@ -560,7 +604,7 @@ else
       done
     ) &
   fi
-  exec "\$MLX_BIN" --model "\$PACK_DIR" --host "\$HOST" --port "\$PORT" "\${EXTRA[@]+\${EXTRA[@]}}"
+  exec "\$MLX_BIN" --model "\$PACK_DIR" --host "\$HOST" --port "\$PORT" \${EXTRA[@]+"\${EXTRA[@]}"}
 fi
 EOF
 chmod +x "$LAUNCHER"
@@ -577,5 +621,5 @@ if [[ "$START_NOW" == "1" ]]; then
   echo ""
   BROWSER_FLAG=()
   [[ "$OPEN_BROWSER" == "0" ]] && BROWSER_FLAG=(--no-browser)
-  exec "$LAUNCHER" --host "$HOST" --port "$PORT" "${BROWSER_FLAG[@]+${BROWSER_FLAG[@]}}"
+  exec "$LAUNCHER" --host "$HOST" --port "$PORT" "${BROWSER_FLAG[@]+"${BROWSER_FLAG[@]}"}"
 fi
