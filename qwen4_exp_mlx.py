@@ -27,6 +27,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,7 +38,11 @@ import mlx.nn as nn
 import mlx_lm.models.gated_delta as gd
 import numpy as np
 from mlx.utils import tree_flatten
-from mlx_lm.models.activations import swiglu
+try:
+    from mlx_lm.models.activations import swiglu
+except ImportError:
+    def swiglu(gate: mx.array, x: mx.array) -> mx.array:
+        return nn.silu(gate) * x
 from mlx_lm.models.base import (
     BaseModelArgs,
     create_attention_mask,
@@ -315,6 +320,7 @@ class SigmoidRMSNormGated(nn.Module):
 
     def __init__(self, hidden_size: int, eps: float = 1e-6):
         super().__init__()
+
         self.weight = mx.ones((hidden_size,))
         self.eps = float(eps)
 
@@ -446,7 +452,8 @@ class GatedDeltaNet(nn.Module):
         )
         if cache is not None:
             cache[1] = state
-            cache.advance(S)
+            if hasattr(cache, "advance"):
+                cache.advance(S)
 
         out = self.norm(out, z)
         return self.out_proj(out.reshape(B, S, -1))
@@ -643,6 +650,14 @@ class QSACache:
         self.pooled_len = 0
         self.pooled_f32_t = None
 
+    @property
+    def state(self) -> List[mx.array]:
+        return [
+            x
+            for x in (self.kv.keys, self.kv.values, self.raw_keys, self.pooled, self.pooled_f32_t)
+            if x is not None
+        ]
+
     def is_trimmable(self) -> bool:
         return True
 
@@ -654,8 +669,24 @@ class QSACache:
             self.reset()
             return prev
         trimmed = self.kv.trim(n)
-        self.pooled_len = int(self.kv.offset) // self.ratio
+        self.pooled_len = min(self.pooled_len, int(self.kv.offset) // self.ratio)
         return trimmed
+
+    def __deepcopy__(self, memo: dict) -> "QSACache":
+        nc = QSACache(self.ratio, self.pos_offset)
+        off = int(self.kv.offset)
+        if self.kv.keys is not None and off > 0:
+            nc.kv.keys = mx.contiguous(self.kv.keys[..., :off, :] + 0)
+            nc.kv.values = mx.contiguous(self.kv.values[..., :off, :] + 0)
+            nc.kv.offset = off
+        if self.raw_keys is not None and off > 0:
+            nc.raw_keys = mx.contiguous(self.raw_keys[:, :off, :] + 0)
+        nb = min(int(self.pooled_len), off // max(1, int(self.ratio)))
+        if self.pooled is not None and nb > 0:
+            nc.pooled = mx.contiguous(self.pooled[:, :nb, :] + 0)
+            nc.pooled_len = nb
+        nc.pooled_f32_t = None
+        return nc
 
 
 class QSAIndexer(nn.Module):
@@ -983,6 +1014,7 @@ class _MmapSidecarTable:
             mm = np.memmap(
                 path,
                 dtype=np_dt,
+
                 mode="r",
                 offset=data_off + b,
                 shape=tuple(info["shape"]),
@@ -1018,6 +1050,127 @@ class _MmapSidecarTable:
         return deq.reshape(*ids.shape, -1)
 
 
+def _has_indexed_ngram_shards(model_dir: Union[str, Path]) -> bool:
+    """Detect ``mlx-serve`` packs storing per-head ``.ple.ple_embedding.ngram_embedding.<h>.weight`` in shards."""
+    idx_p = Path(model_dir) / "model.safetensors.index.json"
+    if not idx_p.is_file():
+        return False
+    try:
+        wm = json.loads(idx_p.read_text(encoding="utf-8")).get("weight_map", {})
+    except Exception:
+        return False
+    return any(
+        ".ple.ple_embedding.ngram_embedding." in k
+        and k.endswith(".weight")
+        and k.rsplit(".ngram_embedding.", 1)[1].split(".", 1)[0].isdigit()
+        for k in wm
+    )
+
+
+class _MultiShardIndexMmapTable:
+    """Zero-copy SSD ``np.memmap`` N-gram reader for ``mlx-serve`` packs (`ddalcu/Qwen4-*-MLX-Serve-*`).
+
+    Maps each per-head prime table ``ngram_embedding.0..H-1.{weight,scales,biases}`` directly inside
+    the pack's ``model-0000X-of-000YY.safetensors`` shards (0 GB GPU VRAM, 0 GB repacking).
+    """
+
+    def __init__(
+        self,
+        model_dir: Path,
+        layer_idx: int,
+        head_offsets: Sequence[int],
+        head_dim: int,
+    ):
+        idx_p = model_dir / "model.safetensors.index.json"
+        wm: Dict[str, str] = json.loads(idx_p.read_text(encoding="utf-8")).get("weight_map", {})
+        dt_map = {"U32": np.uint32, "BF16": np.uint16, "F16": np.uint16, "F32": np.float32}
+        hdr_cache: Dict[str, Tuple[int, dict]] = {}
+
+        def _get_hdr(shard_name: str) -> Tuple[int, dict]:
+            if shard_name not in hdr_cache:
+                with open(model_dir / shard_name, "rb") as f:
+                    hlen = struct.unpack("<Q", f.read(8))[0]
+                    hdr = json.loads(f.read(hlen))
+                hdr_cache[shard_name] = (8 + hlen, hdr)
+            return hdr_cache[shard_name]
+
+        self._offsets = [int(x) for x in head_offsets]
+        self._head_dim = int(head_dim)
+        self._heads: List[Dict[str, Tuple[np.memmap, str]]] = []
+        self._head_meta: List[Tuple[int, int]] = []  # (bits, group_size)
+
+        for h in range(len(self._offsets)):
+            h_maps: Dict[str, Tuple[np.memmap, str]] = {}
+            for part in ("weight", "scales", "biases"):
+                matched_key = None
+                for pfx in (
+                    f"model.layers.{layer_idx}.ple.ple_embedding.ngram_embedding.{h}.{part}",
+                    f"language_model.model.layers.{layer_idx}.ple.ple_embedding.ngram_embedding.{h}.{part}",
+                    f"model.language_model.layers.{layer_idx}.ple.ple_embedding.ngram_embedding.{h}.{part}",
+                ):
+                    if pfx in wm:
+                        matched_key = pfx
+                        break
+                if matched_key is None:
+                    continue
+                sf = wm[matched_key]
+                data_off, hdr = _get_hdr(sf)
+                info = hdr[matched_key]
+                b, e = info["data_offsets"]
+                mm = np.memmap(
+                    model_dir / sf,
+                    dtype=dt_map[info["dtype"]],
+                    mode="r",
+                    offset=data_off + b,
+                    shape=tuple(info["shape"]),
+                )
+                h_maps[part] = (mm, info["dtype"])
+            if "weight" not in h_maps:
+                raise ValueError(f"Missing mlx-serve ngram_embedding.{h}.weight in {model_dir}")
+            if "scales" in h_maps:
+                w_cols = int(h_maps["weight"][0].shape[-1])
+                s_cols = int(h_maps["scales"][0].shape[-1])
+                gs = self._head_dim // s_cols
+                bits = (w_cols * 32) // self._head_dim
+            else:
+                bits, gs = 0, 0
+            self._heads.append(h_maps)
+            self._head_meta.append((bits, gs))
+
+    def __call__(self, ids: mx.array) -> mx.array:
+        # `ids` has shape [..., H] where column h holds global index `local_id + offset_h`
+        ids_np = np.asarray(mx.stop_gradient(ids), dtype=np.int64)
+        orig_prefix = ids_np.shape[:-1]
+        n_heads = ids_np.shape[-1]
+        flat_2d = ids_np.reshape(-1, n_heads)
+        head_outs: List[mx.array] = []
+        for h in range(n_heads):
+            loc = flat_2d[:, h] - self._offsets[h]
+            h_maps = self._heads[h]
+            bits, gs = self._head_meta[h]
+            if "scales" not in h_maps:
+                w_mm, w_dt = h_maps["weight"]
+                arr = mx.array(np.asarray(w_mm[loc]))
+                if w_dt == "BF16":
+                    arr = arr.view(mx.bfloat16)
+                elif w_dt == "F16":
+                    arr = arr.view(mx.float16)
+                head_outs.append(arr)
+            else:
+                parts = []
+                for name in ("weight", "scales", "biases"):
+                    mm, dt = h_maps[name]
+                    arr = mx.array(np.asarray(mm[loc]))
+                    if dt == "BF16":
+                        arr = arr.view(mx.bfloat16)
+                    elif dt == "F16":
+                        arr = arr.view(mx.float16)
+                    parts.append(arr)
+                head_outs.append(mx.dequantize(parts[0], parts[1], parts[2], group_size=gs, bits=bits))
+        stacked = mx.stack(head_outs, axis=1)  # [N_tok, H, head_dim]
+        return stacked.reshape(*orig_prefix, n_heads, self._head_dim)
+
+
 class NGramTable(nn.Module):
     """In-memory embedding or lazy SSD-mmapped sidecar table for ``PLELayer``."""
 
@@ -1027,7 +1180,7 @@ class NGramTable(nn.Module):
         self.head_dim = int(head_dim)
         self.ple_index = int(ple_index)
         self._sidecar_mode = bool(sidecar)
-        self._sidecar: Optional[_MmapSidecarTable] = None
+        self._sidecar: Optional[Any] = None
         if not sidecar:
             self.weight = mx.zeros((self.rows, self.head_dim), dtype=mx.bfloat16)
 
@@ -1035,6 +1188,15 @@ class NGramTable(nn.Module):
         self.pop("weight", None)
         self._sidecar_mode = True
         self._sidecar = _MmapSidecarTable(Path(path), ple_index=self.ple_index)
+
+    def attach_indexed_shards(
+        self, model_dir: Union[str, Path], layer_idx: int, head_offsets: Sequence[int]
+    ) -> None:
+        self.pop("weight", None)
+        self._sidecar_mode = True
+        self._sidecar = _MultiShardIndexMmapTable(
+            Path(model_dir), layer_idx=layer_idx, head_offsets=head_offsets, head_dim=self.head_dim
+        )
 
     def __call__(self, ids: mx.array) -> mx.array:
         ids = mx.stop_gradient(ids)
@@ -1448,8 +1610,6 @@ class Model(nn.Module):
         stacked: Dict[str, Dict[int, mx.array]] = {}
         hid = self.language_model.args.hidden_size
         explicit_conv = self.args.text_config.get("qwen4_norm_convention")
-        if explicit_conv is None and self.args.text_config.get("hc_norm_shifted") is True:
-            explicit_conv = "folded"
         is_raw_hf = any(
             k.startswith("model.language_model.") or ".mlp.experts.gate_up_proj" in k
             for k in weights
@@ -1459,17 +1619,27 @@ class Model(nn.Module):
         # Dequantize any HF block-wise FP8 (`*_scale_inv`) weight pairs to BF16 first
         deq_inputs = dequantize_fp8_weights(weights)
 
+        hc_lowrank = int(self.language_model.args.hc_lowrank)
+        hc_count = int(self.language_model.args.hc_count)
+
         for k, v in deq_inputs.items():
-            if k.startswith(("model.visual.", "vision_tower.", "mtp.", "language_model.mtp.")):
+            if k.startswith(("model.visual.", "model.vision_tower.", "vision_tower.", "mtp.", "language_model.mtp.")):
                 continue
             if k.startswith("model.language_model."):
                 k = k.replace("model.language_model.", "language_model.model.", 1)
             elif k.startswith("model.") and not k.startswith("model.language_model."):
                 k = "language_model." + k
-            elif k == "lm_head.weight":
-                k = "language_model.lm_head.weight"
+            elif k.startswith("lm_head."):
+                k = "language_model." + k
             elif not k.startswith("language_model."):
                 k = "language_model." + k
+
+            # Split `mlx-serve` (`ddalcu/Qwen4-*-MLX-Serve-*`) fused Hyper-Connection `[hc_lowrank + hc_count, ...]`
+            if ".input_mix_weight_down." in k and v.ndim == 2 and int(v.shape[0]) == hc_lowrank + hc_count:
+                hc_pfx, sfx = k.rsplit(".input_mix_weight_down.", 1)
+                out[f"{hc_pfx}.input_mix_weight_down.{sfx}"] = v[:hc_lowrank]
+                out[f"{hc_pfx}.block_inject_weight.{sfx}"] = v[hc_lowrank:]
+                continue
 
             if ".mlp.experts." in k and "scale_inv" not in k:
                 if k.endswith(("gate_up_proj", "down_proj")):
@@ -1575,14 +1745,37 @@ def _qwen4_text_post_weight_load(
     self: Qwen4ExpTextModel, model_dir: Union[str, Path], cfg_dict: Optional[dict] = None
 ) -> None:
     sidecar_path = resolve_ngram_sidecar(model_dir, cfg_dict)
-    if sidecar_path is None:
+    if sidecar_path is not None:
+        for layer in self.layers:
+            if "ple" in layer:
+                layer.ple.ple_embedding.ngram_embedding.attach_sidecar(sidecar_path)
         return
-    for layer in self.layers:
-        if "ple" in layer:
-            layer.ple.ple_embedding.ngram_embedding.attach_sidecar(sidecar_path)
+    if _has_indexed_ngram_shards(model_dir):
+        for l_idx, layer in enumerate(self.layers):
+            if "ple" in layer:
+                offs = np.asarray(layer.ple.ple_embedding.ngram_heads_offsets).tolist()
+                layer.ple.ple_embedding.ngram_embedding.attach_indexed_shards(
+                    model_dir, layer_idx=l_idx, head_offsets=offs
+                )
 
 
 Qwen4ExpTextModel.post_weight_load = _qwen4_text_post_weight_load
+
+
+def resolve_qwen4_model_dir(model_or_repo: Union[str, Path]) -> Path:
+    """Resolve a local MLX pack directory or download a HuggingFace repo (skipping vision shards)."""
+    cand = Path(model_or_repo).expanduser()
+    if cand.exists():
+        return cand.resolve()
+    from huggingface_hub import snapshot_download
+
+    dl_kwargs: Dict[str, Any] = {
+        "ignore_patterns": ["*vision*", "*.gguf"],
+    }
+    local_dir_env = os.environ.get("QWEN_NEXT_DOWNLOAD_DIR", "").strip()
+    if local_dir_env:
+        dl_kwargs["local_dir"] = str(Path(local_dir_env).expanduser())
+    return Path(snapshot_download(repo_id=str(model_or_repo), **dl_kwargs)).resolve()
 
 
 def load_qwen4_exp_model(
@@ -1591,13 +1784,14 @@ def load_qwen4_exp_model(
     load_tokenizer: bool = True,
 ):
     """Load a raw HF (BF16/FP8), ``mlx-community``, ``mlx-serve``, or ``mtplx``
-    ``Qwen3.8-Flash-Next`` (``qwen4_exp``) checkpoint directory cleanly.
+    ``Qwen3.8-Flash-Next`` (``qwen4_exp``) checkpoint directory or HF repo ID cleanly.
     """
-    path = Path(model_dir)
-    cfg_dict = json.loads((path / "config.json").read_text())
+    path = resolve_qwen4_model_dir(model_dir)
+    cfg_dict = json.loads((path / "config.json").read_text(encoding="utf-8"))
     sidecar_path = resolve_ngram_sidecar(path, cfg_dict)
+    indexed_ngram = sidecar_path is None and _has_indexed_ngram_shards(path)
     cfg_for_args = copy.deepcopy(cfg_dict)
-    if sidecar_path is not None:
+    if sidecar_path is not None or indexed_ngram:
         if isinstance(cfg_for_args.get("text_config"), dict):
             cfg_for_args["text_config"]["ngram_sidecar"] = True
         else:
@@ -1605,32 +1799,53 @@ def load_qwen4_exp_model(
 
     model_args = ModelArgs.from_dict(cfg_for_args)
     model = Model(model_args)
+    object.__setattr__(model, "_source_model_dir", path)
 
     skip_names = {
         "mtp.safetensors",
         "model-mtp.safetensors",
+        "model-mtp-00001-of-00001.safetensors",
         "ngram-table.safetensors",
         "ngram_table.bin",
         "model-vision.safetensors",
+        "optiq/optiq_vision.safetensors",
         "loop_adapter.safetensors",
     }
     if sidecar_path is not None:
         skip_names.add(sidecar_path.name)
 
+    def _is_trunk_shard(fn: str) -> bool:
+        low = fn.lower()
+        return fn not in skip_names and "vision" not in low and "model-mtp" not in low
+
+    def _is_skipped_key(k: str) -> bool:
+        if k.startswith(("model.visual.", "model.vision_tower.", "vision_tower.", "mtp.", "language_model.mtp.")):
+            return True
+        if indexed_ngram and ".ple.ple_embedding.ngram_embedding." in k:
+            return True
+        return False
+
     idx_path = path / "model.safetensors.index.json"
     if idx_path.is_file():
-        wm = json.loads(idx_path.read_text()).get("weight_map", {})
-        shard_files = [
-            path / fn for fn in sorted(set(wm.values())) if fn not in skip_names
-        ]
+        wm = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map", {})
+        trunk_shards = {
+            fn
+            for k, fn in wm.items()
+            if not _is_skipped_key(k) and _is_trunk_shard(fn)
+        }
+        shard_files = [path / fn for fn in sorted(trunk_shards)]
     else:
         shard_files = sorted(
-            p for p in path.glob("*.safetensors") if p.name not in skip_names
+            p for p in path.glob("*.safetensors") if _is_trunk_shard(p.name)
         )
 
     raw_weights: Dict[str, mx.array] = {}
     for sf in shard_files:
-        raw_weights.update(mx.load(str(sf)))
+        loaded_sf = mx.load(str(sf))
+        for k, v in loaded_sf.items():
+            if not _is_skipped_key(k):
+                raw_weights[k] = v
+        del loaded_sf
 
     sanitized = model.sanitize(raw_weights)
     del raw_weights
@@ -1677,9 +1892,50 @@ def load_qwen4_exp_model(
 
     if not load_tokenizer:
         return model
-    from qwen4_chat_utils import load_tokenizer_safe
+    try:
+        from mlx_lm.tokenizer_utils import load_tokenizer as load_mlx_tokenizer
 
-    tok = load_tokenizer_safe(path, local_files_only=True)
+        tok = load_mlx_tokenizer(Path(path))
+    except Exception:
+        tok_raw = None
+        try:
+            from qwen4_chat_utils import load_tokenizer_safe
+
+            tok_raw = load_tokenizer_safe(path, local_files_only=True)
+        except Exception:
+            tok_json = Path(path) / "tokenizer.json"
+            if tok_json.is_file():
+                from transformers import PreTrainedTokenizerFast
+
+                tcfg_p = Path(path) / "tokenizer_config.json"
+                tcfg = json.loads(tcfg_p.read_text(encoding="utf-8")) if tcfg_p.is_file() else {}
+
+                def _ts(v: Any, d: Optional[str] = None) -> Optional[str]:
+                    return v.get("content", d) if isinstance(v, dict) else (str(v) if isinstance(v, str) else d)
+
+                tok_raw = PreTrainedTokenizerFast(
+                    tokenizer_file=str(tok_json),
+                    eos_token=_ts(tcfg.get("eos_token"), "<|im_end|>"),
+                    pad_token=_ts(tcfg.get("pad_token"), "<|endoftext|>"),
+                )
+                tmpl = tcfg.get("chat_template") or (
+                    (Path(path) / "chat_template.jinja").read_text(encoding="utf-8")
+                    if (Path(path) / "chat_template.jinja").is_file()
+                    else None
+                )
+                if tmpl:
+                    tok_raw.chat_template = tmpl
+                tok_raw.name_or_path = str(path)
+            else:
+                from transformers import AutoTokenizer
+
+                tok_raw = AutoTokenizer.from_pretrained(str(path), trust_remote_code=True, local_files_only=True)
+        try:
+            from mlx_lm.tokenizer_utils import TokenizerWrapper
+
+            tok = tok_raw if isinstance(tok_raw, TokenizerWrapper) else TokenizerWrapper(tok_raw)
+        except Exception:
+            tok = tok_raw
     return model, tok
 
 

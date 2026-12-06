@@ -117,7 +117,19 @@ def main() -> None:
             reas = _elide_clauses(reas, rng, 0.22)
 
         r_toks = len(chat_enc.tok.tokenize_segment(reas, allow_special=False)) if use_think else 0
-        eff = ("low" if r_toks < 2048 else ("high" if r_toks < 8192 else "xhigh")) if use_think else "off"
+        explicit_eff = str(r.get("effort") or "").strip().lower()
+        if not use_think:
+            eff = "off"
+        elif explicit_eff in ("xhigh", "high", "low"):
+            eff = explicit_eff
+        else:
+            # Match evaluation prefix distribution (`xhigh` on hard reasoning/coding/agentic, `high` on tool/LCB-33)
+            # instead of tagging <2048-tok traces as `low` (which caused 0% `xhigh` anchors at max_seq_len=8192).
+            dom = str(r.get("domain") or "").lower()
+            if dom == "invoice_tools":
+                eff = "high"
+            else:
+                eff = "xhigh" if (r_toks >= 512 or rng.random() < 0.75) else "high"
 
         msgs = [
             {"role": "user", "content": prompt},

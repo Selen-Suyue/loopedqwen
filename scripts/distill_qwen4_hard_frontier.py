@@ -102,6 +102,31 @@ def _norm_stdout(s: str) -> str:
     return "\n".join(ln.rstrip() for ln in s.replace("\r\n", "\n").strip().splitlines())
 
 
+def _child_env_single_thread() -> Dict[str, str]:
+    env = dict(os.environ)
+    env.update(
+        {
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "VECLIB_MAXIMUM_THREADS": "1",
+            "NUMEXPR_NUM_THREADS": "1",
+        }
+    )
+    return env
+
+
+def _limit_cf_child_mem() -> None:
+    if sys.platform.startswith("linux"):
+        try:
+            import resource
+
+            resource.setrlimit(resource.RLIMIT_DATA, (2 * (1024**3), 2 * (1024**3)))
+            resource.setrlimit(resource.RLIMIT_AS, (6 * (1024**3), 6 * (1024**3)))
+        except Exception:
+            pass
+
+
 def _verify_codeforces_stdio(tests: List[Dict[str, str]], full_text: str, timeout_s: float = 3.0) -> Tuple[bool, str]:
     if "</think>" not in full_text:
         return False, "missing_think_close"
@@ -129,6 +154,9 @@ def _verify_codeforces_stdio(tests: List[Dict[str, str]], full_text: str, timeou
                     capture_output=True,
                     text=True,
                     timeout=timeout_s,
+                    start_new_session=True,
+                    env=_child_env_single_thread(),
+                    preexec_fn=_limit_cf_child_mem if sys.platform.startswith("linux") else None,
                 )
             except subprocess.TimeoutExpired:
                 return False, f"timeout_tc{t_idx}"
@@ -372,45 +400,105 @@ def merge_hard_with_existing(
     existing_jsonl: Path,
     merged_out: Path,
     *,
-    keep_existing_think: int = 1000,
-    keep_existing_direct: int = 350,
+    keep_existing_think: int = 900,
+    keep_existing_direct: int = 240,
+    n_val: int = 80,
+    n_ret: int = 320,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Merge newly distilled hard-frontier traces with the hardest slice of existing verified traces."""
+    """Merge hard-frontier traces with existing verified traces and assign deterministic `split` (`sup`|`ret`|`val`)."""
     rng = random.Random(seed)
-    hard_rows = [json.loads(ln) for ln in hard_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    raw_hard = [json.loads(ln) for ln in hard_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+    # Filter out trivial 3/3 (<1200 char) traces while keeping 100% of frontier (k_passed < k_total) + >=1200 char traces
+    hard_math: List[dict] = []
+    hard_cf: List[dict] = []
+    dropped_trivial = 0
+    for r in raw_hard:
+        kp = int(r.get("k_passed", 1))
+        kt = int(r.get("k_total", 3))
+        r_len = len(r.get("reasoning") or "")
+        if kp >= kt and r_len < 1200:
+            dropped_trivial += 1
+            continue
+        if "codeforces" in str(r.get("domain") or ""):
+            hard_cf.append(r)
+        else:
+            hard_math.append(r)
+
+    rng.shuffle(hard_math)
+    rng.shuffle(hard_cf)
 
     ext_think: List[dict] = []
     ext_direct: List[dict] = []
+    ext_tool_bug: List[dict] = []
     if existing_jsonl.exists():
         for ln in existing_jsonl.read_text(encoding="utf-8").splitlines():
             if not ln.strip():
                 continue
             r = json.loads(ln)
+            dom = str(r.get("domain") or "")
             if r.get("mode") == "think" and (r.get("reasoning") or "").strip():
-                ext_think.append(r)
+                if dom in ("invoice_tools", "bugfix"):
+                    ext_tool_bug.append(r)
+                else:
+                    ext_think.append(r)
             else:
                 ext_direct.append(r)
 
-    # Keep the hardest/longest existing think traces (plus balanced domain coverage)
     ext_think.sort(key=lambda r: len(r.get("reasoning") or ""), reverse=True)
-    selected_ext_think = ext_think[:keep_existing_think]
+    rng.shuffle(ext_tool_bug)
     rng.shuffle(ext_direct)
-    selected_ext_direct = ext_direct[:keep_existing_direct]
 
-    merged = hard_rows + selected_ext_think + selected_ext_direct
+    # Stratified disjoint `val` split: ~40% hard math, ~40% hard Codeforces, ~20% existing think
+    n_val_math = min(len(hard_math) // 5, int(round(n_val * 0.4)))
+    n_val_cf = min(len(hard_cf) // 5, int(round(n_val * 0.4)))
+    n_val_ext = max(8, n_val - n_val_math - n_val_cf)
+
+    val_rows = hard_math[:n_val_math] + hard_cf[:n_val_cf] + ext_think[:n_val_ext]
+    rem_math = hard_math[n_val_math:]
+    rem_cf = hard_cf[n_val_cf:]
+    rem_ext_think = ext_think[n_val_ext : n_val_ext + keep_existing_think]
+
+    # Retention `ret` split: direct + tool/bugfix traces (preserves BFCL, Agentic, Direct with KL guard)
+    n_ret_dir = min(len(ext_direct), keep_existing_direct)
+    n_ret_tb = min(len(ext_tool_bug), max(0, n_ret - n_ret_dir))
+    ret_rows = ext_direct[:n_ret_dir] + ext_tool_bug[:n_ret_tb]
+    sup_tool_bug = ext_tool_bug[n_ret_tb : n_ret_tb + 200]
+
+    # Upsample true frontier problems (k_passed < k_total, where stock_t1 failed >=1 rollout) 2x in `sup`
+    sup_rows: List[dict] = []
+    frontier_upsampled = 0
+    for r in rem_math + rem_cf:
+        sup_rows.append(r)
+        if int(r.get("k_passed", 1)) < int(r.get("k_total", 3)):
+            rc2 = dict(r)
+            rc2["id"] = f"{r.get('id')}_up2"
+            sup_rows.append(rc2)
+            frontier_upsampled += 1
+    sup_rows.extend(rem_ext_think)
+    sup_rows.extend(sup_tool_bug)
+
+    merged: List[dict] = []
+    for split_name, bucket_rows in (("val", val_rows), ("ret", ret_rows), ("sup", sup_rows)):
+        for r in bucket_rows:
+            rc = dict(r)
+            rc["split"] = split_name
+            merged.append(rc)
     rng.shuffle(merged)
     merged_out.parent.mkdir(parents=True, exist_ok=True)
     merged_out.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in merged), encoding="utf-8")
 
-    think_lens = sorted(len(r.get("reasoning") or "") for r in merged if r.get("mode") == "think")
+    think_lens = sorted(len(r.get("reasoning") or "") for r in sup_rows if r.get("mode") == "think")
     stats = {
-        "hard_rows": len(hard_rows),
-        "existing_think_kept": len(selected_ext_think),
-        "existing_direct_kept": len(selected_ext_direct),
+        "raw_hard": len(raw_hard),
+        "dropped_trivial_3of3": dropped_trivial,
+        "val_rows": len(val_rows),
+        "ret_rows": len(ret_rows),
+        "sup_rows": len(sup_rows),
         "merged_total": len(merged),
-        "think_p50_chars": think_lens[len(think_lens) // 2] if think_lens else 0,
-        "think_p75_chars": think_lens[int(len(think_lens) * 0.75)] if think_lens else 0,
+        "sup_think_p50_chars": think_lens[len(think_lens) // 2] if think_lens else 0,
+        "sup_think_p75_chars": think_lens[int(len(think_lens) * 0.75)] if think_lens else 0,
     }
     print(f"[merge_hard_frontier] {json.dumps(stats)}", flush=True)
     return stats
@@ -423,18 +511,18 @@ def main() -> None:
     ap.add_argument("--out", default=str(ROOT / "data/qwen4_35b_traces/sft_hard_frontier_qwen4_35b.jsonl"))
     ap.add_argument("--existing-traces", default=str(ROOT / "data/qwen4_35b_traces/sft_verified_qwen4_35b.jsonl"))
     ap.add_argument("--merged-out", default=str(ROOT / "data/qwen4_35b_traces/sft_v22_hard_merged.jsonl"))
-    ap.add_argument("--n-math", type=int, default=1600)
-    ap.add_argument("--n-codeforces", type=int, default=1600)
+    ap.add_argument("--n-math", type=int, default=1200)
+    ap.add_argument("--n-codeforces", type=int, default=1200)
     ap.add_argument("--min-cf-rating", type=int, default=1300)
     ap.add_argument("--max-cf-rating", type=int, default=2200)
     ap.add_argument("--k-think", type=int, default=3)
-    ap.add_argument("--max-think-tokens", type=int, default=10240)
-    ap.add_argument("--max-model-len", type=int, default=14336)
+    ap.add_argument("--max-think-tokens", type=int, default=7200)
+    ap.add_argument("--max-model-len", type=int, default=10240)
     ap.add_argument("--batch-size", type=int, default=128)
     ap.add_argument("--gpu-memory-utilization", type=float, default=0.88)
     ap.add_argument("--min-think-chars", type=int, default=600)
-    ap.add_argument("--keep-existing-think", type=int, default=1000)
-    ap.add_argument("--keep-existing-direct", type=int, default=350)
+    ap.add_argument("--keep-existing-think", type=int, default=900)
+    ap.add_argument("--keep-existing-direct", type=int, default=240)
     ap.add_argument("--hf-sync-repo", default="", help="Optional HF staging repo for incremental backup")
     ap.add_argument("--hf-sync-path", default="", help="Optional path_in_repo for incremental backup")
     ap.add_argument("--seed", type=int, default=20261207)
@@ -478,29 +566,38 @@ def main() -> None:
     from vllm import LLM, SamplingParams
 
     tok = load_tokenizer_safe(args.model)
-    llm_kw = dict(
+    llm_kw: Dict[str, Any] = dict(
         model=args.model,
         trust_remote_code=True,
+        dtype="auto" if "fp8" in args.model.lower() else "bfloat16",
         gpu_memory_utilization=args.gpu_memory_utilization,
         max_model_len=args.max_model_len,
-        enable_prefix_caching=True,
+        max_num_seqs=128,
+        max_num_batched_tokens=16384,
+        enable_prefix_caching=False,
         compilation_config={"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"},
+        additional_config={"gdn_prefill_backend": "triton"},
     )
-    try:
-        llm = LLM(**llm_kw, attention_config={"indexer_kv_dtype": "fp8"})
-    except TypeError:
+    llm = None
+    for extra_kw in (
+        {"attention_config": {"indexer_kv_dtype": "fp8"}, "engram_config": {"cpu_offload": True}},
+        {"attention_config": {"indexer_kv_dtype": "fp8"}},
+        {},
+    ):
+        trial_kw = dict(llm_kw)
+        if "engram_config" not in extra_kw:
+            trial_kw["max_num_seqs"] = 64
+        try:
+            llm = LLM(**trial_kw, **extra_kw)
+            print(f"[hard_frontier] vLLM engine active with {extra_kw}", flush=True)
+            break
+        except (TypeError, ValueError) as exc:
+            print(f"[hard_frontier] fallback from {extra_kw}: {exc}", flush=True)
+            continue
+    if llm is None:
         llm = LLM(**llm_kw)
 
-    sp = SamplingParams(
-        n=max(1, args.k_think),
-        temperature=1.0,
-        top_p=0.95,
-        top_k=20,
-        max_tokens=args.max_think_tokens,
-        skip_special_tokens=False,
-        seed=args.seed,
-    )
-
+    k_reps = max(1, int(args.k_think))
     t0 = time.time()
     kept = 0
     frontier_kept = 0
@@ -511,21 +608,36 @@ def main() -> None:
             batch = [it for it in pool[b_start : b_start + args.batch_size] if str(it["id"]) not in done_ids]
             if not batch:
                 continue
-            rendered = [
-                make_vllm_prompt(tok, it["prompt"], enable_thinking=True, reasoning_effort="high")[0]
-                for it in batch
-            ]
-            outs = llm.generate(rendered, sp, use_tqdm=False)
+            prompts_flat: List[Any] = []
+            sps_flat: List[SamplingParams] = []
+            for rep in range(k_reps):
+                for p_i, it in enumerate(batch):
+                    p_obj, plen = make_vllm_prompt(tok, it["prompt"], enable_thinking=True, reasoning_effort="xhigh")
+                    req_max = max(256, min(int(args.max_think_tokens), int(args.max_model_len) - plen - 64))
+                    prompts_flat.append(p_obj)
+                    sps_flat.append(
+                        SamplingParams(
+                            temperature=0.6,
+                            top_p=0.95,
+                            top_k=20,
+                            max_tokens=req_max,
+                            skip_special_tokens=False,
+                            seed=int(args.seed) + rep * 100000 + b_start + p_i,
+                        )
+                    )
+            outs = llm.generate(prompts_flat, sps_flat, use_tqdm=False)
 
             ver_tasks: List[Tuple[int, int, dict, str, int]] = []
             cand_texts: Dict[Tuple[int, int], str] = {}
-            for p_i, (it, req_out) in enumerate(zip(batch, outs)):
-                for c_i, comp in enumerate(req_out.outputs):
+            n_b = len(batch)
+            for p_i, it in enumerate(batch):
+                for c_i in range(k_reps):
+                    comp = outs[c_i * n_b + p_i].outputs[0]
                     n_t = len(comp.token_ids)
                     total_gen_toks += n_t
                     if comp.finish_reason != "stop":
                         continue
-                    txt = decode_tokens_keep_think(tok, list(comp.token_ids))
+                    txt = decode_tokens_keep_think(tok, list(comp.token_ids), comp.text)
                     if "</think>" not in txt:
                         continue
                     cand_texts[(p_i, c_i)] = txt
@@ -549,10 +661,11 @@ def main() -> None:
                 rec = {
                     "id": it["id"],
                     "mode": "think",
+                    "effort": "xhigh",
                     "domain": it["domain"],
                     "difficulty": it.get("difficulty", ""),
                     "k_passed": k_passed,
-                    "k_total": args.k_think,
+                    "k_total": k_reps,
                     "source_model": args.model,
                     "prompt": it["prompt"],
                     "reasoning": reas,

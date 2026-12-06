@@ -592,6 +592,16 @@ def run_worker(args: argparse.Namespace) -> None:
         keep_s = {x.strip() for x in args.only_suites.split(",") if x.strip()}
         suites = {k: v for k, v in suites.items() if k in keep_s}
 
+    if "humaneval_plus_direct" in suites and suites["humaneval_plus_direct"]["items"]:
+        he0 = suites["humaneval_plus_direct"]["items"][0]
+        canon = he0.get("canonical_solution")
+        if canon:
+            assert grade_humaneval_plus(he0, canon), (
+                "[PREFLIGHT ABORT] grade_humaneval_plus failed on HumanEval/0 canonical_solution! "
+                "Check numpy installation and RLIMIT_AS in eval_public_coding.py."
+            )
+            print("[preflight] HumanEval+ canonical_solution self-test PASS!", flush=True)
+
     # Parse arms `TAG|CKPT|OMEGA`
     arms: List[Tuple[str, str, float]] = []
     for spec in args.arms.split(";"):
@@ -744,81 +754,205 @@ def run_worker(args: argparse.Namespace) -> None:
                 llm.collective_rpc("set_loop_cd_thinking", args=(thinking,))
 
             items = scfg["items"]
+            is_stochastic = float(scfg["temp"]) > 0.0 and sname in ("aime_2024", "aime_2025", "livecodebench_v6")
+            k_reps = max(1, int(getattr(args, "stochastic_n", 1))) if is_stochastic else 1
+            arm_effort = ("low" if tag == "stock_low_t1" else scfg.get("effort")) if thinking else None
             prompts: List[Any] = []
             sps: List[SamplingParams] = []
-            for i, it in enumerate(items):
-                up = build_prompt_v4(sname, it)
-                p_obj, plen = make_vllm_prompt(
-                    tok,
-                    up,
-                    enable_thinking=thinking,
-                    reasoning_effort=scfg.get("effort") if thinking else None,
-                )
-                req_max = max(256, min(int(scfg["max_tokens"]), max_model_len - plen - 64))
-                sp_kw: Dict[str, Any] = {
-                    "temperature": float(scfg["temp"]),
-                    "top_p": float(scfg["top_p"]),
-                    "max_tokens": req_max,
-                    "skip_special_tokens": False,
-                }
-                if int(scfg["top_k"]) > 0:
-                    sp_kw["top_k"] = int(scfg["top_k"])
-                if float(scfg["temp"]) > 0.0:
-                    sp_kw["seed"] = 42 + i
-                prompts.append(p_obj)
-                sps.append(SamplingParams(**sp_kw))
+            for rep in range(k_reps):
+                for i, it in enumerate(items):
+                    up = build_prompt_v4(sname, it)
+                    p_obj, plen = make_vllm_prompt(
+                        tok,
+                        up,
+                        enable_thinking=thinking,
+                        reasoning_effort=arm_effort,
+                    )
+                    req_max = max(256, min(int(scfg["max_tokens"]), max_model_len - plen - 64))
+                    sp_kw: Dict[str, Any] = {
+                        "temperature": float(scfg["temp"]),
+                        "top_p": float(scfg["top_p"]),
+                        "max_tokens": req_max,
+                        "skip_special_tokens": False,
+                    }
+                    if int(scfg["top_k"]) > 0:
+                        sp_kw["top_k"] = int(scfg["top_k"])
+                    if float(scfg["temp"]) > 0.0:
+                        sp_kw["seed"] = 42 + rep * 10000 + i
+                    prompts.append(p_obj)
+                    sps.append(SamplingParams(**sp_kw))
+
+            from qwen4_chat_utils import encode_text_with_specials
+
+            te_ids = encode_text_with_specials(tok, "</think>", allow_special=True)
+            think_end_id: Optional[int] = te_ids[0] if len(te_ids) == 1 else None
+            raw_budget = int(getattr(args, "think_budget", 0) or 0)
+            forced_flags = [False] * len(prompts)
 
             t0 = time.perf_counter()
-            outs = llm.generate(prompts, sps)
+            if raw_budget > 0 and thinking and think_end_id is not None:
+                import copy
+                from types import SimpleNamespace
+
+                ans_reserve = 4096 if int(scfg["max_tokens"]) >= 16384 else 2048
+                eff_budget = min(raw_budget, max(2048, int(scfg["max_tokens"]) - ans_reserve))
+                forced_suffix_ids = encode_text_with_specials(
+                    tok,
+                    "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.",
+                    allow_special=False,
+                ) + [think_end_id]
+
+                sps_p1 = []
+                for sp in sps:
+                    sp1 = copy.deepcopy(sp)
+                    sp1.max_tokens = min(int(sp.max_tokens), eff_budget)
+                    sps_p1.append(sp1)
+
+                outs_p1 = llm.generate(prompts, sps_p1)
+                gen_ids = [list(o.outputs[0].token_ids) for o in outs_p1]
+                fin_reasons = [str(o.outputs[0].finish_reason or "stop") for o in outs_p1]
+
+                cont_idx: List[int] = []
+                cont_prompts: List[Any] = []
+                cont_sps: List[SamplingParams] = []
+                for j, (g1, f1) in enumerate(zip(gen_ids, fin_reasons)):
+                    if f1 != "length" or int(sps[j].max_tokens) <= len(g1):
+                        continue
+                    if think_end_id not in g1:
+                        forced_flags[j] = True
+                        g1 = g1 + forced_suffix_ids
+                        gen_ids[j] = g1
+                    rem_room = int(sps[j].max_tokens) - len(g1)
+                    if rem_room < 32:
+                        continue
+                    sp2 = copy.deepcopy(sps[j])
+                    sp2.max_tokens = rem_room
+                    if sp2.seed is not None:
+                        sp2.seed = int(sp2.seed) + 777777
+                    cont_idx.append(j)
+                    cont_prompts.append({"prompt_token_ids": list(prompts[j]["prompt_token_ids"]) + g1})
+                    cont_sps.append(sp2)
+
+                if cont_idx:
+                    outs_p2 = llm.generate(cont_prompts, cont_sps)
+                    for j, o2 in zip(cont_idx, outs_p2):
+                        gen_ids[j] = gen_ids[j] + list(o2.outputs[0].token_ids)
+                        fin_reasons[j] = str(o2.outputs[0].finish_reason or "stop")
+
+                outs = [
+                    SimpleNamespace(outputs=[SimpleNamespace(token_ids=g1, finish_reason=f1, text="")])
+                    for g1, f1 in zip(gen_ids, fin_reasons)
+                ]
+                print(
+                    f"[think-budget] {sname}::{tag} eff_budget={eff_budget} continued={len(cont_idx)} forced={sum(forced_flags)}/{len(prompts)}",
+                    flush=True,
+                )
+            else:
+                outs = llm.generate(prompts, sps)
             wall_s = time.perf_counter() - t0
 
-            n_pass = 0
+            n_pass_sum = 0.0
+            n_unforced_pass_sum = 0.0
             tot_gen_toks = 0
+            all_think_toks: List[int] = []
             n_len_trunc = 0
+            n_forced_tot = sum(1 for x in forced_flags if x)
             rows_out: List[dict] = []
-            for i, (it, o) in enumerate(zip(items, outs)):
-                g = o.outputs[0]
-                ntok = len(g.token_ids)
-                tot_gen_toks += ntok
-                fin = str(g.finish_reason or "stop")
-                if fin == "length":
-                    n_len_trunc += 1
-                raw_txt = decode_tokens_keep_think(tok, g.token_ids, g.text)
-                full_txt = (
-                    f"<think>\n{raw_txt}"
-                    if (thinking and not raw_txt.lstrip().startswith("<think>"))
-                    else raw_txt
-                )
-                ok = (fin == "stop") and bool(grade_v4(sname, it, full_txt, thinking=thinking))
-                if ok:
-                    n_pass += 1
+            n_items = len(items)
+            for i, it in enumerate(items):
+                rep_oks: List[bool] = []
+                rep_unforced_oks: List[bool] = []
+                rep_toks: List[int] = []
+                rep_think_toks: List[int] = []
+                rep_forced: List[bool] = []
+                rep_fins: List[str] = []
+                for rep in range(k_reps):
+                    flat_idx = rep * n_items + i
+                    o = outs[flat_idx]
+                    g = o.outputs[0]
+                    tids = list(g.token_ids)
+                    ntok = len(tids)
+                    tot_gen_toks += ntok
+                    fin = str(g.finish_reason or "stop")
+                    if fin == "length":
+                        n_len_trunc += 1
+                    raw_txt = decode_tokens_keep_think(tok, tids, g.text)
+                    full_txt = (
+                        f"<think>\n{raw_txt}"
+                        if (thinking and not raw_txt.lstrip().startswith("<think>"))
+                        else raw_txt
+                    )
+                    if not thinking:
+                        th_tok = 0
+                    elif think_end_id is not None and think_end_id in tids:
+                        th_tok = tids.index(think_end_id)
+                    else:
+                        cut_pos = raw_txt.find("</think>")
+                        th_tok = ntok if cut_pos < 0 else int(round(ntok * cut_pos / max(1, len(raw_txt))))
+                    all_think_toks.append(th_tok)
+
+                    was_forced = bool(forced_flags[flat_idx])
+                    ok = (fin == "stop") and bool(grade_v4(sname, it, full_txt, thinking=thinking))
+                    unforced_ok = bool(ok and not was_forced)
+                    rep_oks.append(ok)
+                    rep_unforced_oks.append(unforced_ok)
+                    rep_toks.append(ntok)
+                    rep_think_toks.append(th_tok)
+                    rep_forced.append(was_forced)
+                    rep_fins.append(fin)
+                p_cnt = sum(1 for x in rep_oks if x)
+                up_cnt = sum(1 for x in rep_unforced_oks if x)
+                p_frac = p_cnt / float(k_reps)
+                up_frac = up_cnt / float(k_reps)
+                n_pass_sum += p_frac
+                n_unforced_pass_sum += up_frac
                 qid = str(it.get("question_id") or it.get("task_id") or it.get("id") or i)
                 rows_out.append({
                     "i": i,
                     "question_id": qid,
-                    "passed": ok,
-                    "tokens": ntok,
-                    "finish": fin,
+                    "passed": bool(p_cnt >= (k_reps + 1) // 2),
+                    "passed_count": p_cnt,
+                    "k_reps": k_reps,
+                    "pass_frac": round(p_frac, 4),
+                    "unforced_pass_frac": round(up_frac, 4),
+                    "tokens": round(sum(rep_toks) / float(k_reps), 1),
+                    "think_tokens": round(sum(rep_think_toks) / float(k_reps), 1),
+                    "rep_oks": rep_oks,
+                    "rep_unforced_oks": rep_unforced_oks,
+                    "rep_toks": rep_toks,
+                    "rep_think_toks": rep_think_toks,
+                    "rep_forced": rep_forced,
+                    "finish": rep_fins[0] if k_reps == 1 else ("length" if all(f == "length" for f in rep_fins) else "stop"),
                 })
 
             with rec_path.open("w") as rf:
                 for r in rows_out:
                     rf.write(json.dumps(r) + "\n")
 
+            total_rollouts = max(1, len(items) * k_reps)
+            sorted_th = sorted(all_think_toks)
+            med_th = float(sorted_th[len(sorted_th) // 2]) if sorted_th else 0.0
             summary: Dict[str, Any] = {
                 "arm": tag,
                 "suite": sname,
                 "T": 1 if args.control_t1 else int(args.num_passes),
                 "control_t1": bool(args.control_t1),
                 "omega": 0.0 if args.control_t1 else float(omega),
+                "effort": arm_effort or "off",
+                "think_budget": raw_budget if thinking else 0,
                 "n": len(items),
-                "passed": n_pass,
-                "acc_pct": round(100.0 * n_pass / max(1, len(items)), 2),
-                "mean_tokens": round(tot_gen_toks / max(1, len(items)), 1),
+                "k_reps": k_reps,
+                "passed": round(n_pass_sum, 2) if k_reps > 1 else int(round(n_pass_sum)),
+                "acc_pct": round(100.0 * n_pass_sum / max(1, len(items)), 2),
+                "unforced_acc_pct": round(100.0 * n_unforced_pass_sum / max(1, len(items)), 2),
+                "forced_pct": round(100.0 * n_forced_tot / float(total_rollouts), 2),
+                "mean_tokens": round(tot_gen_toks / float(total_rollouts), 1),
+                "mean_think_tokens": round(sum(all_think_toks) / float(total_rollouts), 1),
+                "median_think_tokens": round(med_th, 1),
                 "total_tokens": tot_gen_toks,
                 "wall_sec": round(wall_s, 2),
                 "tok_per_sec": round(tot_gen_toks / max(wall_s, 1e-6), 1),
-                "trunc_pct": round(100.0 * n_len_trunc / max(1, len(items)), 2),
+                "trunc_pct": round(100.0 * n_len_trunc / float(total_rollouts), 2),
             }
             if sname in ("livecodebench_v6", "lcb_dsv41_all33"):
                 by_q = {r["question_id"]: r for r in rows_out}
@@ -831,11 +965,11 @@ def run_worker(args: argparse.Namespace) -> None:
                 ):
                     hits = [by_q[q] for q in sub_ids if q in by_q]
                     if hits:
-                        p_sub = sum(1 for r in hits if r["passed"])
+                        p_sub = sum(float(r.get("pass_frac", float(r["passed"]))) for r in hits)
                         dsv_subs[sub_name] = {
                             "n": len(hits),
                             "expected": len(sub_ids),
-                            "passed": p_sub,
+                            "passed": round(p_sub, 2),
                             "acc_pct": round(100.0 * p_sub / len(hits), 2),
                             "mean_tokens": round(sum(r["tokens"] for r in hits) / len(hits), 1),
                         }
@@ -872,6 +1006,20 @@ def run_worker(args: argparse.Namespace) -> None:
                 print(f"[hf-sync warn] {tag}: {exc}", flush=True)
 
 
+def _two_sided_binom_p(w: int, l: int) -> float:
+    import math
+
+    n = w + l
+    if n == 0:
+        return 1.0
+    k = min(w, l)
+    log2_n = n * math.log(2.0)
+    tail = 0.0
+    for j in range(k + 1):
+        tail += math.exp(math.lgamma(n + 1) - math.lgamma(j + 1) - math.lgamma(n - j + 1) - log2_n)
+    return min(1.0, 2.0 * tail)
+
+
 def aggregate_scorecard(out_dir: Path, arm_order: Sequence[str], model_name: str = "") -> dict:
     sums: Dict[str, Dict[str, dict]] = {}
     for sp in sorted(out_dir.glob("*.summary.json")):
@@ -894,7 +1042,7 @@ def aggregate_scorecard(out_dir: Path, arm_order: Sequence[str], model_name: str
     ]
     present_suites = [s for s in suite_order if any(s in sums.get(a, {}) for a in arm_order)]
     md_lines = [
-        f"# Looped {title_model} v4.1 Wide-Open-Channel — Non-Confounded Scorecard",
+        f"# Looped {title_model} — Controlled Non-Confounded Scorecard",
         "",
         "| Arm | Layers | " + " | ".join(f"`{s}`" for s in present_suites) + " | Macro Avg (%) | Mean `tok/s` |",
         "|---|---:|" + "---:|" * (len(present_suites) + 2),
@@ -910,11 +1058,72 @@ def aggregate_scorecard(out_dir: Path, arm_order: Sequence[str], model_name: str
         tps = [ad[s]["tok_per_sec"] for s in present_suites if s in ad]
         macro = round(sum(accs) / max(1, len(accs)), 2)
         mean_tps = round(sum(tps) / max(1, len(tps)), 1)
-        cells = [f"{ad[s]['acc_pct']:.2f}% ({ad[s]['mean_tokens']:.0f}t)" if s in ad else "—" for s in present_suites]
+        cells = [
+            f"{ad[s]['acc_pct']:.2f}% ({ad[s].get('mean_think_tokens', ad[s]['mean_tokens']):.0f}t)"
+            if s in ad
+            else "—"
+            for s in present_suites
+        ]
         md_lines.append(f"| **`{arm}`** | `{layers}` | " + " | ".join(cells) + f" | **`{macro:.2f}%`** | `{mean_tps:.1f}` |")
         table_rows.append({"arm": arm, "layers": layers, "macro_avg_pct": macro, "mean_tok_per_sec": mean_tps, "suites": ad})
 
-    report = {"arms": table_rows, "markdown": "\n".join(md_lines)}
+    paired_vs_stock: Dict[str, Any] = {}
+    if "stock_t1" in sums:
+        md_lines.extend(["", "## Paired Comparisons vs `stock_t1` (Exact Seed-Matched Rollouts)", ""])
+        for arm in arm_order:
+            if arm == "stock_t1" or arm not in sums:
+                continue
+            arm_pairs: Dict[str, Any] = {}
+            tot_w = tot_l = tot_shorter = tot_longer = 0
+            parts = []
+            for s in present_suites:
+                f_base = out_dir / f"{s}_stock_t1.jsonl"
+                f_arm = out_dir / f"{s}_{arm}.jsonl"
+                if not (f_base.exists() and f_arm.exists()):
+                    continue
+                rb = {r["i"]: r for r in (json.loads(l) for l in f_base.read_text().splitlines() if l.strip())}
+                ra = {r["i"]: r for r in (json.loads(l) for l in f_arm.read_text().splitlines() if l.strip())}
+                w = l = sh = lg = 0
+                for idx in sorted(set(rb) & set(ra)):
+                    b_oks = rb[idx].get("rep_oks") or [bool(rb[idx]["passed"])]
+                    a_oks = ra[idx].get("rep_oks") or [bool(ra[idx]["passed"])]
+                    b_th = rb[idx].get("rep_think_toks") or [float(rb[idx].get("think_tokens", rb[idx]["tokens"]))]
+                    a_th = ra[idx].get("rep_think_toks") or [float(ra[idx].get("think_tokens", ra[idx]["tokens"]))]
+                    for bo, ao in zip(b_oks, a_oks):
+                        if ao and not bo:
+                            w += 1
+                        elif bo and not ao:
+                            l += 1
+                    for bt, at in zip(b_th, a_th):
+                        if at < bt:
+                            sh += 1
+                        elif at > bt:
+                            lg += 1
+                p_acc = _two_sided_binom_p(w, l)
+                p_th = _two_sided_binom_p(sh, lg)
+                tot_w += w
+                tot_l += l
+                tot_shorter += sh
+                tot_longer += lg
+                arm_pairs[s] = {"w": w, "l": l, "p_acc": round(p_acc, 4), "shorter": sh, "longer": lg, "p_think": round(p_th, 4)}
+                parts.append(f"`{s}` W/L={w}/{l} (p={p_acc:.2f}), think S/L={sh}/{lg} (p={p_th:.2g})")
+            p_tot_acc = _two_sided_binom_p(tot_w, tot_l)
+            p_tot_th = _two_sided_binom_p(tot_shorter, tot_longer)
+            paired_vs_stock[arm] = {
+                "total_w": tot_w,
+                "total_l": tot_l,
+                "total_p_acc": round(p_tot_acc, 4),
+                "total_shorter": tot_shorter,
+                "total_longer": tot_longer,
+                "total_p_think": round(p_tot_th, 4),
+                "suites": arm_pairs,
+            }
+            md_lines.append(
+                f"- **`{arm}` vs `stock_t1`**: pooled W/L=`+{tot_w}/-{tot_l}` (`p={p_tot_acc:.3f}`), "
+                f"think shorter/longer=`{tot_shorter}/{tot_longer}` (`p={p_tot_th:.3g}`) — " + "; ".join(parts)
+            )
+
+    report = {"arms": table_rows, "paired_vs_stock_t1": paired_vs_stock, "markdown": "\n".join(md_lines)}
     (out_dir / "scorecard_v4.json").write_text(json.dumps(report, indent=2))
     (out_dir / "SCORECARD_V4.md").write_text("\n".join(md_lines) + "\n")
     print("\n" + "\n".join(md_lines) + "\n", flush=True)
@@ -934,6 +1143,12 @@ def main() -> None:
     ap.add_argument("--out-dir", default="runs/v4_open_channel/eval_6arm")
     ap.add_argument("--think-cap", type=int, default=28672)
     ap.add_argument(
+        "--think-budget",
+        type=int,
+        default=0,
+        help="Optional documented Qwen thinking budget (reserves 4,096 answer tokens and appends forced </think> identically across all arms)",
+    )
+    ap.add_argument(
         "--include-dsv41-all33",
         action="store_true",
         help="Also run exact DeepSeek-V4.1 LCBv6 all33 protocol (temp=0, effort=high, max_tokens=32768) with smoke4/lcb20/R13 breakdown",
@@ -944,6 +1159,7 @@ def main() -> None:
     ap.add_argument("--num-passes", type=int, default=1)
     ap.add_argument("--control-t1", action="store_true")
     ap.add_argument("--cd-ref", default="prev")
+    ap.add_argument("--stochastic-n", type=int, default=1, help="Number of independent seeded rollouts (avg@K) on stochastic suites (aime_2024, aime_2025, livecodebench_v6)")
     ap.add_argument("--arms", default="")
     args = ap.parse_args()
 
@@ -970,6 +1186,7 @@ def main() -> None:
     t1_arms = [
         f"v31_t1_lora|{v31_spec}|0.0",
         "stock_t1|none|0.0",
+        "stock_low_t1|none|0.0",
     ]
     if v4_spec:
         t1_arms.append(f"v4_t1_lora|{v4_spec}|0.0")
@@ -983,6 +1200,7 @@ def main() -> None:
     # Worker 2: T=2 arms (80 layers, zero restarts!)
     t2_arms = [
         f"v31_t2|{v31_spec}|0.0",
+        "v41_t2_nolink|none|0.0",
     ]
     if v4_spec:
         t2_arms.extend([f"v4_t2|{v4_spec}|0.0", f"v4_t2_cd020|{v4_spec}|0.20"])
@@ -1040,6 +1258,10 @@ def main() -> None:
             cmd.extend(["--only-suites", args.only_suites])
         if args.include_dsv41_all33:
             cmd.append("--include-dsv41-all33")
+        if int(args.think_budget) > 0:
+            cmd.extend(["--think-budget", str(args.think_budget)])
+        if int(args.stochastic_n) > 1:
+            cmd.extend(["--stochastic-n", str(args.stochastic_n)])
         cmd.extend(extra_flags)
         rc = subprocess.call(cmd, env=w_env, cwd="/tmp")
         if rc != 0:
@@ -1068,6 +1290,8 @@ def main() -> None:
 
     ordered = [
         "stock_t1",
+        "stock_low_t1",
+        "v41_t2_nolink",
         "matched_t1_lora",
         "v31_t1_lora",
         "v31_t2",

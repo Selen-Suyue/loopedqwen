@@ -42,6 +42,37 @@ def is_qwen4_tokenizer(tok: Any) -> bool:
     return "Supported efforts are xhigh, high, low and off" in tmpl
 
 
+def _load_tokenizers_backend_dir_fallback(dir_path: Path):
+    import json
+    from transformers import PreTrainedTokenizerFast
+
+    tok_json = dir_path / "tokenizer.json"
+    if not tok_json.is_file():
+        raise FileNotFoundError(f"Missing tokenizer.json in {dir_path}")
+    tcfg_path = dir_path / "tokenizer_config.json"
+    tcfg = json.loads(tcfg_path.read_text(encoding="utf-8")) if tcfg_path.is_file() else {}
+
+    def _tok_str(val: Any, default: Optional[str] = None) -> Optional[str]:
+        if isinstance(val, dict):
+            return val.get("content", default)
+        return str(val) if isinstance(val, str) else default
+
+    tok = PreTrainedTokenizerFast(
+        tokenizer_file=str(tok_json),
+        eos_token=_tok_str(tcfg.get("eos_token"), "<|im_end|>"),
+        pad_token=_tok_str(tcfg.get("pad_token"), "<|endoftext|>"),
+        bos_token=_tok_str(tcfg.get("bos_token"), None),
+        unk_token=_tok_str(tcfg.get("unk_token"), None),
+    )
+    tmpl = tcfg.get("chat_template")
+    if not tmpl and (dir_path / "chat_template.jinja").is_file():
+        tmpl = (dir_path / "chat_template.jinja").read_text(encoding="utf-8")
+    if tmpl:
+        tok.chat_template = tmpl
+    tok.name_or_path = str(dir_path)
+    return tok
+
+
 def load_tokenizer_safe(model_id_or_dir: str | Path, *, local_files_only: bool = False):
     from transformers import AutoTokenizer
 
@@ -53,9 +84,14 @@ def load_tokenizer_safe(model_id_or_dir: str | Path, *, local_files_only: bool =
     except (ImportError, ValueError, KeyError, OSError):
         compat = Path(target) / "tokenizer-compat"
         if compat.is_dir():
-            return AutoTokenizer.from_pretrained(
-                str(compat), local_files_only=local_files_only
-            )
+            try:
+                return AutoTokenizer.from_pretrained(
+                    str(compat), local_files_only=local_files_only
+                )
+            except (ImportError, ValueError, KeyError, OSError):
+                return _load_tokenizers_backend_dir_fallback(compat)
+        if Path(target).is_dir() and (Path(target) / "tokenizer.json").is_file():
+            return _load_tokenizers_backend_dir_fallback(Path(target))
         return AutoTokenizer.from_pretrained(
             target, subfolder="tokenizer-compat", local_files_only=local_files_only
         )

@@ -53,18 +53,37 @@ def extract_code(text: str, thinking: bool) -> Optional[str]:
     return stripped if ("def " in stripped or "class Solution" in stripped or "import " in stripped or "input(" in stripped) else None
 
 
+def _child_python_env() -> dict:
+    import os
+
+    env = dict(os.environ)
+    env.update(
+        {
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "VECLIB_MAXIMUM_THREADS": "1",
+            "NUMEXPR_NUM_THREADS": "1",
+        }
+    )
+    return env
+
+
 def _limit_child_memory() -> None:
-    """Cap untrusted benchmark child Python processes at 2 GiB virtual address space on Linux
-    so pathological allocations (`[0] * 10**10`) raise instant MemoryError instead of triggering
-    the container cgroup OOM-killer against vLLM's EngineCore.
+    """Cap untrusted benchmark child Python processes on Linux without breaking `import numpy` on 128-vCPU hosts.
+
+    OpenBLAS / glibc arenas reserve several GiB of virtual address space (`RLIMIT_AS`) even at 1 thread,
+    so `RLIMIT_AS` is set to 8 GiB while `RLIMIT_DATA` caps heap growth at 3 GiB (`[0] * 10**10` raises
+    instant `MemoryError` instead of triggering the container cgroup OOM-killer against vLLM).
     """
     if sys.platform.startswith("linux"):
         try:
             import resource
 
-            cap = 2 * (1024**3)
-            resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
-            resource.setrlimit(resource.RLIMIT_DATA, (cap, cap))
+            data_cap = 3 * (1024**3)
+            as_cap = 8 * (1024**3)
+            resource.setrlimit(resource.RLIMIT_DATA, (data_cap, data_cap))
+            resource.setrlimit(resource.RLIMIT_AS, (as_cap, as_cap))
         except Exception:
             pass
 
@@ -94,6 +113,7 @@ def grade_humaneval_plus(item: dict, code: Optional[str], timeout_s: float = 8.0
             text=True,
             timeout=timeout_s,
             start_new_session=True,
+            env=_child_python_env(),
             preexec_fn=_limit_child_memory if sys.platform.startswith("linux") else None,
         )
         return proc.returncode == 0
@@ -155,6 +175,7 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
                 text=True,
                 timeout=timeout_s,
                 start_new_session=True,
+                env=_child_python_env(),
                 preexec_fn=_limit_child_memory if sys.platform.startswith("linux") else None,
             )
             return proc.returncode == 0
@@ -179,6 +200,7 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
                 text=True,
                 timeout=min(per_case_to, rem),
                 start_new_session=True,
+                env=_child_python_env(),
                 preexec_fn=_limit_child_memory if sys.platform.startswith("linux") else None,
             )
             if proc.returncode != 0:

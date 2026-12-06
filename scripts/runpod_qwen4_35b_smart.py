@@ -492,6 +492,8 @@ mkdir -p /workspace/loopedqwen/tests /workspace/loopedqwen/runs/qwen4_35b_v41/ev
             "scripts/prepare_qwen4_35b_mlx.py",
             "scripts/build_qwen4_anchor_rows.py",
             "scripts/distill_qwen4_35b_traces.py",
+            "scripts/distill_qwen4_hard_frontier.py",
+            "scripts/eval_public_coding.py",
             "scripts/train_flash_loop.py",
             "scripts/train_v3_rlvr.py",
             "scripts/vllm_eval_v4_six_arm.py",
@@ -630,13 +632,31 @@ except Exception:
   --out data/qwen4_35b_traces/sft_hard_frontier_qwen4_35b.jsonl \\
   --existing-traces data/qwen4_35b_traces/sft_verified_qwen4_35b.jsonl \\
   --merged-out data/qwen4_35b_traces/sft_v22_hard_merged.jsonl \\
-  --n-math 1600 \\
-  --n-codeforces 1600 \\
+  --n-math 1200 \\
+  --n-codeforces 1200 \\
   --k-think 3 \\
-  --max-think-tokens 10240 \\
+  --max-think-tokens 7200 \\
+  --max-model-len 10240 \\
   --batch-size 128 \\
   --hf-sync-repo "{args.hf_staging_repo}" \\
   --hf-sync-path "{args.hf_out_prefix}/data/sft_hard_frontier_qwen4_35b.jsonl"
+python3 -u -c "
+import json
+from pathlib import Path
+from scripts.verify_zero_contamination import build_eval_index, check_text_contaminated
+_, eh, g2s, dhf = build_eval_index(Path('runs/qwen4_35b_v41/eval_6arm/_bench_cache'))
+p = Path('data/qwen4_35b_traces/sft_v22_hard_merged.jsonl')
+kept, dropped = [], 0
+for ln in p.read_text(encoding='utf-8').splitlines():
+    if not ln.strip(): continue
+    r = json.loads(ln)
+    bad, _ = check_text_contaminated(r.get('prompt',''), (r.get('reasoning','') + '\\n' + r.get('answer','')), eh, g2s, dhf)
+    if bad: dropped += 1
+    else: kept.append(ln)
+p.write_text('\\n'.join(kept) + '\\n', encoding='utf-8')
+print(f'[ZERO-CONTAMINATION-V22-MERGED PASS] kept={{len(kept)}}, dropped={{dropped}}')
+assert len(kept) >= 800, f'Too few verified v2.2 merged traces: {{len(kept)}}'
+"
 sync_hf_dir "data/qwen4_35b_traces" "{args.hf_out_prefix}/data"
 """ if args.v22_hard_frontier else (f"""
 echo "================ STAGE 1 (RESTORE): Restoring 4,298 Verified Qwen4-35B Traces from HF ================"
@@ -698,26 +718,30 @@ sync_hf_dir "data/qwen4_35b_traces" "{args.hf_out_prefix}/data"
 """))
 
         req_arms_list = [x.strip() for x in args.only_arms.split(",") if x.strip()]
-        has_stock_immediate = bool(args.eval_only and args.wait_for_hf_ckpt and "stock_t1" in req_arms_list)
-        post_ckpt_arms = ",".join(x for x in req_arms_list if x != "stock_t1") if has_stock_immediate else args.only_arms
+        imm_set = {"stock_t1", "stock_low_t1"}
+        imm_arms = ",".join(x for x in req_arms_list if x in imm_set)
+        has_stock_immediate = bool(args.eval_only and args.wait_for_hf_ckpt and imm_arms)
+        post_ckpt_arms = ",".join(x for x in req_arms_list if x not in imm_set) if has_stock_immediate else args.only_arms
 
         stock_immediate_block = f"""
-echo "================ STAGE 4A (IMMEDIATE PARALLEL): Scoring stock_t1 across all 8 suites while SFT finishes ================"
+echo "================ STAGE 4A (IMMEDIATE PARALLEL): Scoring {imm_arms} across all 8 suites while SFT finishes ================"
 export VLLM_EVAL_HF_SYNC_REPO="{args.hf_staging_repo}"
 export VLLM_EVAL_HF_SYNC_PREFIX="{args.hf_out_prefix}"
 /opt/vllm/bin/vllm-python -u scripts/vllm_eval_v4_six_arm.py \\
   --model "{args.hf_model}" \\
   --v41-ckpt "none" \\
   --think-cap 32768 \\
+  --think-budget 28672 \\
   --include-dsv41-all33 \\
-  --only-arms "stock_t1" \\
+  --stochastic-n 3 \\
+  --only-arms "{imm_arms}" \\
   --worker-order "w1" \\
   --out-dir runs/qwen4_35b_v41/eval_6arm
 sync_hf_dir "runs/qwen4_35b_v41/eval_6arm" "{args.hf_out_prefix}/runs/eval_6arm"
 """ if has_stock_immediate else ""
 
         sft_block = (
-            """echo "================ STAGE 2B (v2.2 HARD FRONTIER): Pure Zero-LoRA 200-Step High-LR Bridge SFT (lora_rank=0, anchor_dropout=0, lam_kl=0.05, lam_stop=0.25, prog_w=0.15) ================"
+            """echo "================ STAGE 2B (v2.2 HARD FRONTIER): Pure Zero-LoRA 180-Step High-LR Bridge SFT (lora_rank=0, anchor_dropout=0, lam_kl=0.05, lam_stop=0.06, focal_d1=0.5, prog_w=0.15) ================"
 mkdir -p runs/qwen4_35b_v41/stage2_sft runs/qwen4_35b_v41/hibana_sidecars runs/qwen4_35b_v41/sushi_sidecars
 PYTHONPATH="/workspace/loopedqwen-next/src:/workspace/loopedqwen-next:${PYTHONPATH:-}" \\
 /opt/vllm/bin/vllm-python -u /workspace/loopedqwen-next/scripts/train_fp8_sft.py \\
@@ -727,13 +751,13 @@ PYTHONPATH="/workspace/loopedqwen-next/src:/workspace/loopedqwen-next:${PYTHONPA
   --core-start 12 --core-end 28 \\
   --mixer-layers 15,19,23,27 --mixer-source core_exit \\
   --lora-rank 0 --coda-lora-layers 0 --gate-lora-rank 0 \\
-  --delta-rms-match --steps 200 \\
-  --pack-len 8192 --grad-accum 4 \\
-  --lr 5.0e-4 --lora-lr 0.0 --gate-lr-mult 10.0 --warmup-steps 20 \\
-  --anchor-dropout 0.0 --lam-kl 0.05 --lam-stop 0.25 --ret-frac 0.15 \\
+  --delta-rms-match --steps 180 \\
+  --pack-len 8192 --grad-accum 4 --ce-doc-norm sqrt --focal-d1-gamma 0.5 --long-upsample-factor 2 \\
+  --lr 5.0e-4 --lora-lr 0.0 --gate-lr-mult 10.0 --warmup-steps 18 \\
+  --anchor-dropout 0.0 --lam-kl 0.05 --lam-stop 0.06 --ret-frac 0.15 \\
   --prog-w-d1 0.15 --prog-m-d1 0.020 --prog-w-prev 0.15 --prog-m-prev 0.010 \\
-  --train-passes 2,3 --pin-layers all \\
-  --eval-every 40 --abort-check-step 80 --abort-min-loop-gain 0.005"""
+  --train-passes 2,3 --pin-layers auto \\
+  --eval-every 36 --abort-check-step 72 --abort-min-loop-gain 0.004"""
             if args.v22_hard_frontier
             else """echo "================ STAGE 2B (v2.1): Pure Zero-LoRA 140-Step High-LR Bridge SFT (lora_rank=0, anchor_dropout=0, lam_kl=0.05, lam_stop=0.25, prog_w=0.15) ================"
 mkdir -p runs/qwen4_35b_v41/stage2_sft runs/qwen4_35b_v41/hibana_sidecars runs/qwen4_35b_v41/sushi_sidecars
@@ -816,7 +840,7 @@ echo "[q4-snap] Resolved {args.hf_model} -> $MODEL_SNAP"
   --model-path "$MODEL_SNAP" \\
   --traces-jsonl {"data/qwen4_35b_traces/sft_v22_hard_merged.jsonl" if args.v22_hard_frontier else "data/qwen4_35b_traces/sft_verified_qwen4_35b.jsonl"} \\
   --out-jsonl /workspace/qwen4_35b_rows.jsonl \\
-  {"--max-think 3600 --max-direct 350 --n-val 80 --n-ret 350 --elide-prob 0.0 --max-seq-len 12288" if args.v22_hard_frontier else "--max-seq-len 8192"}
+  {"--honor-row-split --elide-prob 0.0 --max-seq-len 8192" if args.v22_hard_frontier else "--max-seq-len 8192"}
 
 PYTHONPATH="/workspace/loopedqwen-next/src:/workspace/loopedqwen-next:${{PYTHONPATH:-}}" \\
 /opt/vllm/bin/vllm-python -u /workspace/loopedqwen-next/scripts/produce_fp8_anchors.py \\
@@ -824,7 +848,7 @@ PYTHONPATH="/workspace/loopedqwen-next/src:/workspace/loopedqwen-next:${{PYTHONP
   --rows-jsonl /workspace/qwen4_35b_rows.jsonl \\
   --anchor-store /workspace/anchors_qwen4_b12 \\
   --core-start 12 \\
-  --max-seq-len {12288 if args.v22_hard_frontier else 8192}
+  --max-seq-len 8192
 
 {sft_block}
 
@@ -974,7 +998,7 @@ exec /opt/vllm/bin/python "$@"
 EOF_VP
 chmod +x /opt/vllm/bin/vllm-python
 
-for pkg_spec in "hf_transfer:hf_transfer" "pyarrow:pyarrow" "tiktoken:tiktoken" "xgrammar:xgrammar"; do
+for pkg_spec in "numpy:numpy" "hf_transfer:hf_transfer" "pyarrow:pyarrow" "tiktoken:tiktoken" "xgrammar:xgrammar"; do
   mod_name="${{pkg_spec%%:*}}"
   whl_name="${{pkg_spec##*:}}"
   if ! /opt/vllm/bin/vllm-python -c "import ${{mod_name}}" >/dev/null 2>&1; then
@@ -1045,7 +1069,9 @@ if [ -n "{post_ckpt_arms}" ]; then
     --model "{args.hf_model}" \\
     --v41-ckpt "$Q4_SFT_BEST" \\
     --think-cap 32768 \\
+    --think-budget 28672 \\
     --include-dsv41-all33 \\
+    --stochastic-n 3 \\
     --only-arms "{post_ckpt_arms}" \\
     --worker-order "{args.worker_order}" \\
     --out-dir runs/qwen4_35b_v41/eval_6arm
