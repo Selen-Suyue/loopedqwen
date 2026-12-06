@@ -908,22 +908,19 @@ class SlicedLoRALinear(nn.Module):
         res = self.base(x)
         if isinstance(res, tuple):
             out, bias = res
-            is_tuple = True
-        else:
-            out, bias = res, None
-            is_tuple = False
+            return self._add_lora(out, x), bias
+        return self._add_lora(res, x)
 
+    def _add_lora(self, out: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         if self._n_slices == 0 or self._total_rank == 0 or out.numel() == 0:
-            return (out, bias) if is_tuple else out
+            return out
 
         if not self.fp32_eval:
             # Fast 2-kernel Tensor-Core path (`mm` + `addmm`, zero `.clone()` / zero slice loop)
             if self._n_slices == 1 and self._ranges[0][0] == 0 and self._ranges[0][1] == out.shape[-1]:
-                out = _lora_mm_addmm(out, x, getattr(self, "a_t_0"), getattr(self, "b_t_0"))
-                return (out, bias) if is_tuple else out
+                return _lora_mm_addmm(out, x, getattr(self, "a_t_0"), getattr(self, "b_t_0"))
             if self._has_fused and out.shape[-1] == self._fused_b_t.shape[1]:
-                out = _lora_mm_addmm(out, x, self._fused_a_t, self._fused_b_t)
-                return (out, bias) if is_tuple else out
+                return _lora_mm_addmm(out, x, self._fused_a_t, self._fused_b_t)
 
         # Single full-width target in fp32_eval debug mode
         if self._n_slices == 1 and self._ranges[0][0] == 0 and self._ranges[0][1] == out.shape[-1]:
@@ -933,8 +930,7 @@ class SlicedLoRALinear(nn.Module):
                 delta = ((x.float() @ a_t.float()) @ b_t.float()).to(out.dtype)
             else:
                 delta = (x @ a_t.to(x.dtype)) @ b_t.to(x.dtype)
-            out = out + delta
-            return (out, bias) if is_tuple else out
+            return out + delta
 
         # Fallback path (`fp32_eval=True` or dynamic mock base with unknown output width)
         out = out.clone()
@@ -947,7 +943,7 @@ class SlicedLoRALinear(nn.Module):
             else:
                 delta = (x @ a_t.to(x.dtype)) @ b_t.to(x.dtype)
             out[..., start:end] = out[..., start:end] + delta
-        return (out, bias) if is_tuple else out
+        return out
 
 
 def fold_lora_pair(

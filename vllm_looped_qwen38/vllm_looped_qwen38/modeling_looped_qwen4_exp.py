@@ -167,6 +167,85 @@ def _share_qwen4_layer_base_modules(dst_layer: nn.Module, src_layer: nn.Module) 
                     setattr(dst_sa.indexer, i_attr, getattr(src_sa.indexer, i_attr))
 
 
+class _RowParallelLoRALinear(SlicedLoRALinear):
+    """Add the local LoRA delta before vLLM's row-parallel reduction."""
+
+    def forward(self, x: torch.Tensor):
+        base = self.base
+        bias = base.bias if base.tp_rank == 0 and not base.skip_bias_add else None
+        # Match RowParallelLinear's GEMM on the already-sharded, unquantized input.
+        out = base.quant_method.apply(base, x.reshape(-1, x.shape[-1]), bias=bias)
+        out = out.reshape(*x.shape[:-1], base.output_size)
+        out = self._add_lora(out, x)
+        if base.reduce_results:
+            from vllm.distributed import tensor_model_parallel_all_reduce
+
+            out = tensor_model_parallel_all_reduce(out)
+        if base.return_bias:
+            return out, base.bias if base.skip_bias_add else None
+        return out
+
+
+def _shard_qwen4_lora_slices(
+    base: nn.Module,
+    slices: list[tuple[int, int, torch.Tensor, torch.Tensor]],
+    *,
+    column_groups: tuple[int, ...],
+    kv_groups: tuple[int, ...],
+    row_parallel: bool,
+) -> list[tuple[int, int, torch.Tensor, torch.Tensor]]:
+    """Map checkpoint factors to the same TP partition as the base linear.
+
+    Args:
+        base: The rank-local vLLM linear.
+        slices: Adapter ranges and folded factors in checkpoint order.
+        column_groups: Global widths of the logical projections in a fused output.
+        kv_groups: Groups whose shards repeat when TP has more ranks than KV heads.
+        row_parallel: Whether the base linear shards its input features.
+    """
+    tp_size = getattr(base, "tp_size", 1)
+    if tp_size == 1:
+        return slices
+    tp_rank = base.tp_rank
+    if row_parallel:
+        if not base.input_is_parallel:
+            raise ValueError("Qwen4 Loop TP expects a rank-local input to row-parallel LoRA")
+        width = base.input_size_per_partition
+        if any(a.shape[0] != base.input_size for _, _, a, _ in slices):
+            raise ValueError("Qwen4 Loop row-parallel LoRA does not match the global input size")
+        return [(start, end, a.narrow(0, tp_rank * width, width), b) for start, end, a, b in slices]
+
+    if getattr(base, "gather_output", False):
+        raise ValueError("Qwen4 Loop TP expects rank-local output from column-parallel LoRA")
+
+    # QKVZ checkpoints store Q/K/V together, but vLLM shards each head group
+    # independently. Fused QSA may also append a replicated, unadapted indexer.
+    groups = []
+    global_start = local_start = 0
+    replicas = getattr(base, "num_kv_head_replicas", 1)
+    for i, full_width in enumerate(column_groups or (base.output_size,)):
+        repeats = replicas if i in kv_groups else 1
+        local_width, remainder = divmod(full_width, tp_size // repeats)
+        if remainder:
+            raise ValueError(f"Qwen4 Loop LoRA group of width {full_width} cannot be sharded over TP={tp_size}")
+        groups.append((global_start, global_start + full_width, local_start, local_width, tp_rank // repeats))
+        global_start += full_width
+        local_start += local_width
+
+    local_slices = []
+    for start, end, a, b in slices:
+        covered = [group for group in groups if start <= group[0] and group[1] <= end]
+        if not covered or covered[0][0] != start or covered[-1][1] != end or b.shape[1] != end - start:
+            raise ValueError(f"Qwen4 Loop LoRA range {(start, end)} must cover whole projection groups")
+        segments = [
+            b.narrow(1, offset - start + rank * width, width)
+            for offset, _, _, width, rank in covered
+        ]
+        local_end = covered[-1][2] + covered[-1][3]
+        local_slices.append((covered[0][2], local_end, a, torch.cat(segments, dim=1)))
+    return local_slices
+
+
 def _plan_qwen4_layer_loras(
     layer: nn.Module,
     tensors: dict[str, torch.Tensor],
@@ -186,11 +265,29 @@ def _plan_qwen4_layer_loras(
     n_attached = 0
     commits: List[Callable[[], None]] = []
 
-    def _to_dev(pair):
-        return (pair[0].to(device=device), pair[1].to(device=device)) if pair is not None else None
+    def _fold(projection: str):
+        return fold_lora_pair(
+            tensors, f"{key_prefix}.{projection}", lora_alpha=lora_alpha,
+            p_idx=p_idx, rem_idx=rem_idx, per_pass=per_pass, dtype=dtype, max_slot=max_slot,
+        )
 
-    def _stage(owner: nn.Module, attr: str, slices) -> None:
+    def _stage(
+        owner: nn.Module,
+        attr: str,
+        slices: list[tuple[int, int, torch.Tensor, torch.Tensor]],
+        *,
+        column_groups: tuple[int, ...] = (),
+        kv_groups: tuple[int, ...] = (),
+        row_parallel: bool = False,
+        replicated: bool = False,
+    ) -> None:
         mod = getattr(owner, attr)
+        base = mod.base if isinstance(mod, SlicedLoRALinear) else mod
+        if not replicated:
+            slices = _shard_qwen4_lora_slices(
+                base, slices, column_groups=column_groups, kv_groups=kv_groups, row_parallel=row_parallel,
+            )
+        slices = [(start, end, a.to(device=device), b.to(device=device)) for start, end, a, b in slices]
         if isinstance(mod, SlicedLoRALinear):
             mod.validate_slices(slices, allow_partial=True)
             commits.append(lambda m=mod, s=slices: m.update_slices_(s, allow_partial=True))
@@ -200,10 +297,11 @@ def _plan_qwen4_layer_loras(
                 "Cannot attach new SlicedLoRALinear topology during adapter hot-reload; "
                 "reload requires matching or subset LoRA projections to preserve CUDA graphs."
             )
-        SlicedLoRALinear.validate_base_slices(mod, slices)
+        wrapper = _RowParallelLoRALinear if row_parallel and getattr(base, "tp_size", 1) > 1 else SlicedLoRALinear
+        wrapper.validate_base_slices(base, slices)
         commits.append(
-            lambda o=owner, a=attr, m=mod, s=slices: setattr(
-                o, a, SlicedLoRALinear(m, s, fp32_eval=fp32_eval)
+            lambda o=owner, a=attr, m=base, s=slices, w=wrapper: setattr(
+                o, a, w(m, s, fp32_eval=fp32_eval)
             )
         )
 
@@ -215,14 +313,8 @@ def _plan_qwen4_layer_loras(
         qkv_dim = 2 * key_dim + val_dim
         num_v = int(config.linear_num_value_heads)
 
-        pqkv = _to_dev(fold_lora_pair(
-            tensors, f"{key_prefix}.linear_attn.in_proj_qkv",
-            lora_alpha=lora_alpha, p_idx=p_idx, rem_idx=rem_idx, per_pass=per_pass, dtype=dtype, max_slot=max_slot,
-        ))
-        pz = _to_dev(fold_lora_pair(
-            tensors, f"{key_prefix}.linear_attn.in_proj_z",
-            lora_alpha=lora_alpha, p_idx=p_idx, rem_idx=rem_idx, per_pass=per_pass, dtype=dtype, max_slot=max_slot,
-        ))
+        pqkv = _fold("linear_attn.in_proj_qkv")
+        pz = _fold("linear_attn.in_proj_z")
         if hasattr(la, "in_proj_qkvz"):
             qkvz_slices = []
             if pqkv is not None:
@@ -230,24 +322,18 @@ def _plan_qwen4_layer_loras(
             if pz is not None:
                 qkvz_slices.append((qkv_dim, qkv_dim + val_dim, pz[0], pz[1]))
             if qkvz_slices:
-                _stage(la, "in_proj_qkvz", qkvz_slices)
+                _stage(la, "in_proj_qkvz", qkvz_slices, column_groups=(key_dim, key_dim, val_dim, val_dim))
                 n_attached += len(qkvz_slices)
         else:
             if pqkv is not None and hasattr(la, "in_proj_qkv"):
-                _stage(la, "in_proj_qkv", [(0, qkv_dim, pqkv[0], pqkv[1])])
+                _stage(la, "in_proj_qkv", [(0, qkv_dim, *pqkv)], column_groups=(key_dim, key_dim, val_dim))
                 n_attached += 1
             if pz is not None and hasattr(la, "in_proj_z"):
                 _stage(la, "in_proj_z", [(0, val_dim, pz[0], pz[1])])
                 n_attached += 1
 
-        pb = _to_dev(fold_lora_pair(
-            tensors, f"{key_prefix}.linear_attn.in_proj_b",
-            lora_alpha=lora_alpha, p_idx=p_idx, rem_idx=rem_idx, per_pass=per_pass, dtype=dtype, max_slot=max_slot,
-        ))
-        pa = _to_dev(fold_lora_pair(
-            tensors, f"{key_prefix}.linear_attn.in_proj_a",
-            lora_alpha=lora_alpha, p_idx=p_idx, rem_idx=rem_idx, per_pass=per_pass, dtype=dtype, max_slot=max_slot,
-        ))
+        pb = _fold("linear_attn.in_proj_b")
+        pa = _fold("linear_attn.in_proj_a")
         if hasattr(la, "in_proj_ba"):
             ba_slices = []
             if pb is not None:
@@ -255,7 +341,7 @@ def _plan_qwen4_layer_loras(
             if pa is not None:
                 ba_slices.append((num_v, 2 * num_v, pa[0], pa[1]))
             if ba_slices:
-                _stage(la, "in_proj_ba", ba_slices)
+                _stage(la, "in_proj_ba", ba_slices, column_groups=(num_v, num_v))
                 n_attached += len(ba_slices)
         else:
             if pb is not None and hasattr(la, "in_proj_b"):
@@ -265,29 +351,17 @@ def _plan_qwen4_layer_loras(
                 _stage(la, "in_proj_a", [(0, num_v, pa[0], pa[1])])
                 n_attached += 1
 
-        po = _to_dev(fold_lora_pair(
-            tensors, f"{key_prefix}.linear_attn.out_proj",
-            lora_alpha=lora_alpha, p_idx=p_idx, rem_idx=rem_idx, per_pass=per_pass, dtype=dtype, max_slot=max_slot,
-        ))
+        po = _fold("linear_attn.out_proj")
         if po is not None:
-            _stage(la, "out_proj", [(0, hidden, po[0], po[1])])
+            _stage(la, "out_proj", [(0, hidden, *po)], row_parallel=True)
             n_attached += 1
     else:
         sa = layer.self_attn
         q_dim = int(config.num_attention_heads) * int(config.head_dim) * 2
         kv_dim = int(config.num_key_value_heads) * int(config.head_dim)
-        pq = _to_dev(fold_lora_pair(
-            tensors, f"{key_prefix}.self_attn.q_proj",
-            lora_alpha=lora_alpha, p_idx=p_idx, rem_idx=rem_idx, per_pass=per_pass, dtype=dtype, max_slot=max_slot,
-        ))
-        pk = _to_dev(fold_lora_pair(
-            tensors, f"{key_prefix}.self_attn.k_proj",
-            lora_alpha=lora_alpha, p_idx=p_idx, rem_idx=rem_idx, per_pass=per_pass, dtype=dtype, max_slot=max_slot,
-        ))
-        pv = _to_dev(fold_lora_pair(
-            tensors, f"{key_prefix}.self_attn.v_proj",
-            lora_alpha=lora_alpha, p_idx=p_idx, rem_idx=rem_idx, per_pass=per_pass, dtype=dtype, max_slot=max_slot,
-        ))
+        pq = _fold("self_attn.q_proj")
+        pk = _fold("self_attn.k_proj")
+        pv = _fold("self_attn.v_proj")
         if hasattr(sa, "qkv_proj"):
             qkv_slices = []
             if pq is not None:
@@ -297,36 +371,30 @@ def _plan_qwen4_layer_loras(
             if pv is not None:
                 qkv_slices.append((q_dim + kv_dim, q_dim + 2 * kv_dim, pv[0], pv[1]))
             if qkv_slices:
-                _stage(sa, "qkv_proj", qkv_slices)
+                _stage(sa, "qkv_proj", qkv_slices, column_groups=(q_dim, kv_dim, kv_dim), kv_groups=(1, 2))
                 n_attached += len(qkv_slices)
         else:
             if pq is not None and hasattr(sa, "q_proj"):
                 _stage(sa, "q_proj", [(0, q_dim, pq[0], pq[1])])
                 n_attached += 1
             if pk is not None and hasattr(sa, "k_proj"):
-                _stage(sa, "k_proj", [(0, kv_dim, pk[0], pk[1])])
+                _stage(sa, "k_proj", [(0, kv_dim, *pk)], column_groups=(kv_dim,), kv_groups=(0,))
                 n_attached += 1
             if pv is not None and hasattr(sa, "v_proj"):
-                _stage(sa, "v_proj", [(0, kv_dim, pv[0], pv[1])])
+                _stage(sa, "v_proj", [(0, kv_dim, *pv)], column_groups=(kv_dim,), kv_groups=(0,))
                 n_attached += 1
 
-        po = _to_dev(fold_lora_pair(
-            tensors, f"{key_prefix}.self_attn.o_proj",
-            lora_alpha=lora_alpha, p_idx=p_idx, rem_idx=rem_idx, per_pass=per_pass, dtype=dtype, max_slot=max_slot,
-        ))
+        po = _fold("self_attn.o_proj")
         if po is not None:
-            _stage(sa, "o_proj", [(0, hidden, po[0], po[1])])
+            _stage(sa, "o_proj", [(0, hidden, *po)], row_parallel=True)
             n_attached += 1
 
     # MoE router + shared_expert LoRA
     mlp = layer.mlp
-    pr = _to_dev(fold_lora_pair(
-        tensors, f"{key_prefix}.mlp.gate",
-        lora_alpha=lora_alpha, p_idx=p_idx, rem_idx=rem_idx, per_pass=per_pass, dtype=dtype, max_slot=max_slot,
-    ))
+    pr = _fold("mlp.gate")
     if pr is not None and hasattr(mlp, "gate"):
         n_exp = int(config.num_experts)
-        _stage(mlp, "gate", [(0, n_exp, pr[0], pr[1])])
+        _stage(mlp, "gate", [(0, n_exp, *pr)], replicated=True)
         # Keep MoERunner.gate pointing at the SlicedLoRALinear-wrapped `mlp.gate`!
         commits.append(
             lambda m_blk=mlp: setattr(m_blk.experts, "gate", m_blk.gate)
@@ -338,14 +406,8 @@ def _plan_qwen4_layer_loras(
     if hasattr(mlp, "shared_expert") and mlp.shared_expert is not None:
         se = mlp.shared_expert
         se_inter = int(config.shared_expert_intermediate_size)
-        pg = _to_dev(fold_lora_pair(
-            tensors, f"{key_prefix}.mlp.shared_expert.gate_proj",
-            lora_alpha=lora_alpha, p_idx=p_idx, rem_idx=rem_idx, per_pass=per_pass, dtype=dtype, max_slot=max_slot,
-        ))
-        pu = _to_dev(fold_lora_pair(
-            tensors, f"{key_prefix}.mlp.shared_expert.up_proj",
-            lora_alpha=lora_alpha, p_idx=p_idx, rem_idx=rem_idx, per_pass=per_pass, dtype=dtype, max_slot=max_slot,
-        ))
+        pg = _fold("mlp.shared_expert.gate_proj")
+        pu = _fold("mlp.shared_expert.up_proj")
         if hasattr(se, "gate_up_proj"):
             gu_slices = []
             if pg is not None:
@@ -353,7 +415,7 @@ def _plan_qwen4_layer_loras(
             if pu is not None:
                 gu_slices.append((se_inter, 2 * se_inter, pu[0], pu[1]))
             if gu_slices:
-                _stage(se, "gate_up_proj", gu_slices)
+                _stage(se, "gate_up_proj", gu_slices, column_groups=(se_inter, se_inter))
                 n_attached += len(gu_slices)
         else:
             if pg is not None and hasattr(se, "gate_proj"):
@@ -363,12 +425,9 @@ def _plan_qwen4_layer_loras(
                 _stage(se, "up_proj", [(0, se_inter, pu[0], pu[1])])
                 n_attached += 1
 
-        pd = _to_dev(fold_lora_pair(
-            tensors, f"{key_prefix}.mlp.shared_expert.down_proj",
-            lora_alpha=lora_alpha, p_idx=p_idx, rem_idx=rem_idx, per_pass=per_pass, dtype=dtype, max_slot=max_slot,
-        ))
+        pd = _fold("mlp.shared_expert.down_proj")
         if pd is not None and hasattr(se, "down_proj"):
-            _stage(se, "down_proj", [(0, hidden, pd[0], pd[1])])
+            _stage(se, "down_proj", [(0, hidden, *pd)], row_parallel=True)
             n_attached += 1
 
     return n_attached, commits
@@ -447,11 +506,20 @@ def _build_qwen4_loop_classes(
     class _LoopedQwen4Model(BaseModelCls):
         def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
             check_vllm_loop_compilation_config(vllm_config, model_cls_name)
-            super().__init__(vllm_config=vllm_config, prefix=prefix)
-            if get_tensor_model_parallel_world_size() != 1:
+            tp_size = get_tensor_model_parallel_world_size()
+            if tp_size > 1 and looped_prefix != "LoopedQwen4Moe":
                 raise ValueError(f"{model_cls_name} currently requires tensor_parallel_size == 1")
             if get_pp_group().world_size != 1:
                 raise ValueError(f"{model_cls_name} currently requires pipeline_parallel_size == 1")
+            parallel_config = getattr(vllm_config, "parallel_config", None)
+            if tp_size > 1:
+                if getattr(parallel_config, "enable_expert_parallel", False):
+                    raise ValueError(f"{model_cls_name} tensor parallelism requires expert parallelism to be disabled")
+                if getattr(parallel_config, "enable_hc_sp", False) or getattr(
+                    parallel_config, "use_sequence_parallel_moe", False
+                ):
+                    raise ValueError(f"{model_cls_name} tensor parallelism requires HC sequence parallelism to be disabled")
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
 
             self.loop_cfg = _resolve_flash_loop_config(vllm_config)
             self._init_loop_cfg = replace(self.loop_cfg)
