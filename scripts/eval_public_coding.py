@@ -53,6 +53,22 @@ def extract_code(text: str, thinking: bool) -> Optional[str]:
     return stripped if ("def " in stripped or "class Solution" in stripped or "import " in stripped or "input(" in stripped) else None
 
 
+def _limit_child_memory() -> None:
+    """Cap untrusted benchmark child Python processes at 2 GiB virtual address space on Linux
+    so pathological allocations (`[0] * 10**10`) raise instant MemoryError instead of triggering
+    the container cgroup OOM-killer against vLLM's EngineCore.
+    """
+    if sys.platform.startswith("linux"):
+        try:
+            import resource
+
+            cap = 2 * (1024**3)
+            resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+            resource.setrlimit(resource.RLIMIT_DATA, (cap, cap))
+        except Exception:
+            pass
+
+
 def grade_humaneval_plus(item: dict, code: Optional[str], timeout_s: float = 8.0) -> bool:
     if not code:
         return False
@@ -77,6 +93,8 @@ def grade_humaneval_plus(item: dict, code: Optional[str], timeout_s: float = 8.0
             capture_output=True,
             text=True,
             timeout=timeout_s,
+            start_new_session=True,
+            preexec_fn=_limit_child_memory if sys.platform.startswith("linux") else None,
         )
         return proc.returncode == 0
     except Exception:
@@ -136,6 +154,8 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
                 capture_output=True,
                 text=True,
                 timeout=timeout_s,
+                start_new_session=True,
+                preexec_fn=_limit_child_memory if sys.platform.startswith("linux") else None,
             )
             return proc.returncode == 0
         except Exception:
@@ -158,6 +178,8 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
                 capture_output=True,
                 text=True,
                 timeout=min(per_case_to, rem),
+                start_new_session=True,
+                preexec_fn=_limit_child_memory if sys.platform.startswith("linux") else None,
             )
             if proc.returncode != 0:
                 return False

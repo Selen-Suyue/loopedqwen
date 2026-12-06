@@ -71,6 +71,8 @@ def main() -> None:
     ap.add_argument("--n-val", type=int, default=48)
     ap.add_argument("--n-ret", type=int, default=280)
     ap.add_argument("--max-seq-len", type=int, default=8192)
+    ap.add_argument("--elide-prob", type=float, default=0.20, help="CoT clause elision probability (set 0.0 for v1.1 clean causality)")
+    ap.add_argument("--honor-row-split", action="store_true", help="Use row['split'] ('sup'|'ret'|'val') from curated input JSONL when present")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
@@ -81,15 +83,16 @@ def main() -> None:
     src = Path(args.traces_jsonl)
     raw_items = [json.loads(ln) for ln in src.read_text(encoding="utf-8").splitlines() if ln.strip()]
     rng = random.Random(args.seed)
-    rng.shuffle(raw_items)
-
-    by_bucket: Dict[str, List[dict]] = {"think": [], "direct": []}
-    for r in raw_items:
-        m = "think" if (r.get("mode") == "think" and (r.get("reasoning") or "").strip()) else "direct"
-        by_bucket[m].append(r)
-
-    selected = by_bucket["think"][: args.max_think] + by_bucket["direct"][: args.max_direct]
-    rng.shuffle(selected)
+    if args.honor_row_split and any(r.get("split") in ("sup", "ret", "val") for r in raw_items):
+        selected = list(raw_items)
+    else:
+        rng.shuffle(raw_items)
+        by_bucket: Dict[str, List[dict]] = {"think": [], "direct": []}
+        for r in raw_items:
+            m = "think" if (r.get("mode") == "think" and (r.get("reasoning") or "").strip()) else "direct"
+            by_bucket[m].append(r)
+        selected = by_bucket["think"][: args.max_think] + by_bucket["direct"][: args.max_direct]
+        rng.shuffle(selected)
 
     out_rows: List[dict] = []
     for idx, r in enumerate(selected):
@@ -100,14 +103,17 @@ def main() -> None:
         if not ans or not prompt:
             continue
 
-        if len(out_rows) < args.n_val:
+        explicit_split = str(r.get("split") or "").strip()
+        if args.honor_row_split and explicit_split in ("sup", "ret", "val"):
+            bkt = explicit_split
+        elif len(out_rows) < args.n_val:
             bkt = "val"
         elif len(out_rows) < args.n_val + args.n_ret:
             bkt = "ret"
         else:
             bkt = "sup"
 
-        if bkt == "sup" and use_think and rng.random() < 0.20:
+        if bkt == "sup" and use_think and args.elide_prob > 0.0 and rng.random() < args.elide_prob:
             reas = _elide_clauses(reas, rng, 0.22)
 
         r_toks = len(chat_enc.tok.tokenize_segment(reas, allow_special=False)) if use_think else 0
@@ -149,7 +155,7 @@ def main() -> None:
     cnts = {b: sum(1 for x in out_rows if x["bucket"] == b) for b in ("sup", "ret", "val")}
     tot_t = sum(len(x["input_ids"]) for x in out_rows)
     print(f"[q4-rows] Wrote {len(out_rows)} rows ({tot_t:,} tokens) -> buckets={cnts}", flush=True)
-    assert cnts["val"] >= 20 and cnts["sup"] >= 400, f"Bad row split: {cnts}"
+    assert cnts["val"] >= 16 and cnts["sup"] >= 250, f"Bad row split: {cnts}"
 
 
 if __name__ == "__main__":

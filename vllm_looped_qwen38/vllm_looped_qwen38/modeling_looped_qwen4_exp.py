@@ -280,7 +280,7 @@ def _plan_qwen4_layer_loras(
         kv_groups: tuple[int, ...] = (),
         row_parallel: bool = False,
         replicated: bool = False,
-    ) -> None:
+    ) -> bool:
         mod = getattr(owner, attr)
         base = mod.base if isinstance(mod, SlicedLoRALinear) else mod
         if not replicated:
@@ -291,7 +291,14 @@ def _plan_qwen4_layer_loras(
         if isinstance(mod, SlicedLoRALinear):
             mod.validate_slices(slices, allow_partial=True)
             commits.append(lambda m=mod, s=slices: m.update_slices_(s, allow_partial=True))
-            return
+            nonlocal n_attached
+            n_attached += len(slices)
+            return True
+        # Zero-LoRA fast path (e.g. Phase-A pure-recurrence checkpoints): when every folded
+        # LoRA B matrix is exact zero (and finite), omit the identity SlicedLoRALinear wrapper
+        # completely so runtime executes zero dead LoRA GEMMs and preserves bare `.weight` names.
+        if all(torch.isfinite(a).all() and torch.isfinite(b).all() and int(torch.count_nonzero(b).item()) == 0 for _, _, a, b in slices):
+            return False
         if not allow_new_wrappers:
             raise RuntimeError(
                 "Cannot attach new SlicedLoRALinear topology during adapter hot-reload; "
@@ -304,6 +311,8 @@ def _plan_qwen4_layer_loras(
                 o, a, w(m, s, fp32_eval=fp32_eval)
             )
         )
+        n_attached += len(slices)
+        return True
 
     hidden = int(config.hidden_size)
     if getattr(layer, "layer_type", "") == "linear_attention" or hasattr(layer, "linear_attn"):
@@ -323,14 +332,11 @@ def _plan_qwen4_layer_loras(
                 qkvz_slices.append((qkv_dim, qkv_dim + val_dim, pz[0], pz[1]))
             if qkvz_slices:
                 _stage(la, "in_proj_qkvz", qkvz_slices, column_groups=(key_dim, key_dim, val_dim, val_dim))
-                n_attached += len(qkvz_slices)
         else:
             if pqkv is not None and hasattr(la, "in_proj_qkv"):
                 _stage(la, "in_proj_qkv", [(0, qkv_dim, *pqkv)], column_groups=(key_dim, key_dim, val_dim))
-                n_attached += 1
             if pz is not None and hasattr(la, "in_proj_z"):
                 _stage(la, "in_proj_z", [(0, val_dim, pz[0], pz[1])])
-                n_attached += 1
 
         pb = _fold("linear_attn.in_proj_b")
         pa = _fold("linear_attn.in_proj_a")
@@ -342,19 +348,15 @@ def _plan_qwen4_layer_loras(
                 ba_slices.append((num_v, 2 * num_v, pa[0], pa[1]))
             if ba_slices:
                 _stage(la, "in_proj_ba", ba_slices, column_groups=(num_v, num_v))
-                n_attached += len(ba_slices)
         else:
             if pb is not None and hasattr(la, "in_proj_b"):
                 _stage(la, "in_proj_b", [(0, num_v, pb[0], pb[1])])
-                n_attached += 1
             if pa is not None and hasattr(la, "in_proj_a"):
                 _stage(la, "in_proj_a", [(0, num_v, pa[0], pa[1])])
-                n_attached += 1
 
         po = _fold("linear_attn.out_proj")
         if po is not None:
             _stage(la, "out_proj", [(0, hidden, *po)], row_parallel=True)
-            n_attached += 1
     else:
         sa = layer.self_attn
         q_dim = int(config.num_attention_heads) * int(config.head_dim) * 2
@@ -372,36 +374,30 @@ def _plan_qwen4_layer_loras(
                 qkv_slices.append((q_dim + kv_dim, q_dim + 2 * kv_dim, pv[0], pv[1]))
             if qkv_slices:
                 _stage(sa, "qkv_proj", qkv_slices, column_groups=(q_dim, kv_dim, kv_dim), kv_groups=(1, 2))
-                n_attached += len(qkv_slices)
         else:
             if pq is not None and hasattr(sa, "q_proj"):
                 _stage(sa, "q_proj", [(0, q_dim, pq[0], pq[1])])
-                n_attached += 1
             if pk is not None and hasattr(sa, "k_proj"):
                 _stage(sa, "k_proj", [(0, kv_dim, *pk)], column_groups=(kv_dim,), kv_groups=(0,))
-                n_attached += 1
             if pv is not None and hasattr(sa, "v_proj"):
                 _stage(sa, "v_proj", [(0, kv_dim, *pv)], column_groups=(kv_dim,), kv_groups=(0,))
-                n_attached += 1
 
         po = _fold("self_attn.o_proj")
         if po is not None:
             _stage(sa, "o_proj", [(0, hidden, *po)], row_parallel=True)
-            n_attached += 1
 
     # MoE router + shared_expert LoRA
     mlp = layer.mlp
     pr = _fold("mlp.gate")
     if pr is not None and hasattr(mlp, "gate"):
         n_exp = int(config.num_experts)
-        _stage(mlp, "gate", [(0, n_exp, *pr)], replicated=True)
-        # Keep MoERunner.gate pointing at the SlicedLoRALinear-wrapped `mlp.gate`!
-        commits.append(
-            lambda m_blk=mlp: setattr(m_blk.experts, "gate", m_blk.gate)
-            if (hasattr(m_blk, "experts") and hasattr(m_blk.experts, "gate"))
-            else None
-        )
-        n_attached += 1
+        if _stage(mlp, "gate", [(0, n_exp, *pr)], replicated=True):
+            # Keep MoERunner.gate pointing at the SlicedLoRALinear-wrapped `mlp.gate`!
+            commits.append(
+                lambda m_blk=mlp: setattr(m_blk.experts, "gate", m_blk.gate)
+                if (hasattr(m_blk, "experts") and hasattr(m_blk.experts, "gate"))
+                else None
+            )
 
     if hasattr(mlp, "shared_expert") and mlp.shared_expert is not None:
         se = mlp.shared_expert
@@ -416,19 +412,15 @@ def _plan_qwen4_layer_loras(
                 gu_slices.append((se_inter, 2 * se_inter, pu[0], pu[1]))
             if gu_slices:
                 _stage(se, "gate_up_proj", gu_slices, column_groups=(se_inter, se_inter))
-                n_attached += len(gu_slices)
         else:
             if pg is not None and hasattr(se, "gate_proj"):
                 _stage(se, "gate_proj", [(0, se_inter, pg[0], pg[1])])
-                n_attached += 1
             if pu is not None and hasattr(se, "up_proj"):
                 _stage(se, "up_proj", [(0, se_inter, pu[0], pu[1])])
-                n_attached += 1
 
         pd = _fold("mlp.shared_expert.down_proj")
         if pd is not None and hasattr(se, "down_proj"):
             _stage(se, "down_proj", [(0, hidden, *pd)], row_parallel=True)
-            n_attached += 1
 
     return n_attached, commits
 
@@ -617,6 +609,7 @@ def _build_qwen4_loop_classes(
             self._loop_adapters_loaded = False
             self._loras_topology_frozen = False
             self._layer_fwd_params = set(inspect.signature(self.layers[0].forward).parameters)
+            self._base_fwd_params = frozenset(inspect.signature(BaseModelCls.forward).parameters)
             self._uses_deferred_hc = "prev_block_output" in self._layer_fwd_params
 
         def _call_layer(
@@ -914,7 +907,7 @@ def _build_qwen4_loop_classes(
         ) -> torch.Tensor | IntermediateTensors:
             T = self.loop_cfg.num_passes
             if T <= 1:
-                sup_params = inspect.signature(super().forward).parameters
+                sup_params = self._base_fwd_params
                 fwd_kw: dict[str, Any] = {}
                 if ple_input_ids is not None and "ple_input_ids" in sup_params:
                     fwd_kw["ple_input_ids"] = ple_input_ids
@@ -1210,9 +1203,26 @@ def _build_qwen4_loop_classes(
                     self.config.hidden_size * self.config.hc_count,
                 )
 
-        def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        def _finalize_loop_weights(self, loaded: set[str], prefix: str = "") -> set[str]:
             import re
 
+            propagate_loop_pass_kv_scales(
+                self.model.layers,
+                self.model.loop_pass_layers,
+                self.model.loop_cfg.core_start,
+                self.model.loop_cfg.core_end,
+            )
+            self.model.load_loop_adapters()
+            for name, _ in self.named_parameters():
+                full_name = f"{prefix}{name}"
+                if full_name not in loaded:
+                    cand = full_name.replace(".base.", ".")
+                    cand = re.sub(r"\.loop_pass_[a-z]+\.layers\.", ".layers.", cand)
+                    if cand in loaded:
+                        loaded.add(full_name)
+            return loaded
+
+        def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
             ignored_sfx = list(getattr(vq4_module, "_QWEN4_EXP_IGNORED_MISSING_SUFFIXES", ()))
             mapper = self.hf_to_vllm_mapper | WeightsMapper(
                 orig_to_new_substr={"mtp.": None}
@@ -1222,19 +1232,8 @@ def _build_qwen4_loop_classes(
                 ignore_unexpected_suffixes=ignored_sfx if ignored_sfx else None,
             )
             loaded = loader.load_weights(weights, mapper=mapper)
-            propagate_loop_pass_kv_scales(
-                self.model.layers,
-                self.model.loop_pass_layers,
-                self.model.loop_cfg.core_start,
-                self.model.loop_cfg.core_end,
-            )
-            self.model.load_loop_adapters()
-            for name, _ in self.named_parameters():
-                if name not in loaded:
-                    cand = name.replace(".base.", ".")
-                    cand = re.sub(r"\.loop_pass_[a-z]+\.layers\.", ".layers.", cand)
-                    if cand in loaded:
-                        loaded.add(name)
+            if not getattr(self, "_defer_loop_adapter_load", False):
+                self._finalize_loop_weights(loaded)
             return loaded
 
         def forward(
@@ -1309,6 +1308,18 @@ def _build_qwen4_loop_classes(
             self.make_empty_intermediate_tensors = (
                 self.language_model.make_empty_intermediate_tensors
             )
+
+        def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+            # Defer SlicedLoRALinear wrapping until ALL streamed shards finish loading into
+            # `self.language_model`, preventing `.weight` -> `.base.weight` mismatch across
+            # multi-chunk AutoWeightsLoader calls (jasontitus/loopedqwen#8).
+            self.language_model._defer_loop_adapter_load = True
+            try:
+                loaded = super().load_weights(weights)
+            finally:
+                self.language_model._defer_loop_adapter_load = False
+            self.language_model._finalize_loop_weights(loaded, prefix="language_model.")
+            return loaded
 
         def reload_loop_adapters(self, ckpt_path: str) -> str:
             return self.language_model.reload_loop_adapters(ckpt_path)

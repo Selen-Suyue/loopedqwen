@@ -17,6 +17,7 @@ VLLM_LOOPED_CD_REF=first \
 vllm serve Qwen/Qwen4-35B-A3B-FP8 \
   --trust-remote-code \
   --hf-overrides '{"architectures": ["LoopedQwen4MoeForCausalLM"]}' \
+  --tokenizer-mode qwen4 \
   --engram-config '{"cpu_offload": true}' \
   --attention-config '{"indexer_kv_dtype": "fp8"}' \
   --additional-config '{"gdn_prefill_backend": "triton"}' \
@@ -27,6 +28,8 @@ vllm serve Qwen/Qwen4-35B-A3B-FP8 \
   --max-model-len 36864 \
   --no-enable-prefix-caching
 ```
+
+> **Native Qwen4 renderer & SM80 note (contributed by `@mercant1982`):** Pass `--tokenizer-mode qwen4` explicitly for `LoopedQwen4MoeForCausalLM` so vLLM selects the native segment-based Qwen4 chat renderer instead of the generic HF Jinja renderer (retain the HF renderer for older `Qwen3.8-Flash-Next` checkpoints). On SM80 GPUs (A100 / CMP 170HX), use BF16 indexer KV instead of the Hopper FP8 indexer example above.
 
 ### Offline Python `vLLM` Benchmark Harness (`LLM(...)`)
 

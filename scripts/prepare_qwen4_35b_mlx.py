@@ -317,7 +317,11 @@ def main() -> None:
     # 3. Extract `mtp.*` -> `model-mtp.safetensors` (already norm-shifted & 4-bit SwitchGLU? Wait:
     # keep MTP experts BF16 or 8-bit? `load_flash_mtp_weights_into` expects `.weight` or `.mlp.experts.*` BF16;
     # 256 experts x 3 x 2048 x 512 BF16 = only 1.5 GB total for 1 MTP layer!)
-    mtp_keys = [k for k in wm if k.startswith("mtp.") and not k.endswith("_scale_inv")]
+    mtp_keys = [
+        k
+        for k in wm
+        if k.startswith(("mtp.", "model.mtp.", "model.language_model.mtp.")) and not k.endswith("_scale_inv")
+    ]
     if mtp_keys:
         mtp_sub = lru.get_keys(wm, _with_scales(mtp_keys, wm))
         mtp_deq = dequantize_fp8_weights(mtp_sub)

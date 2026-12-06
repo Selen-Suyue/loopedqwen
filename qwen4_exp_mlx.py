@@ -654,7 +654,7 @@ class QSACache:
             self.reset()
             return prev
         trimmed = self.kv.trim(n)
-        self.pooled_len = min(self.pooled_len, int(self.kv.offset) // self.ratio)
+        self.pooled_len = int(self.kv.offset) // self.ratio
         return trimmed
 
 
@@ -1448,6 +1448,8 @@ class Model(nn.Module):
         stacked: Dict[str, Dict[int, mx.array]] = {}
         hid = self.language_model.args.hidden_size
         explicit_conv = self.args.text_config.get("qwen4_norm_convention")
+        if explicit_conv is None and self.args.text_config.get("hc_norm_shifted") is True:
+            explicit_conv = "folded"
         is_raw_hf = any(
             k.startswith("model.language_model.") or ".mlp.experts.gate_up_proj" in k
             for k in weights

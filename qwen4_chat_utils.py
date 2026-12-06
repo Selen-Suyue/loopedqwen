@@ -50,7 +50,7 @@ def load_tokenizer_safe(model_id_or_dir: str | Path, *, local_files_only: bool =
         return AutoTokenizer.from_pretrained(
             target, trust_remote_code=True, local_files_only=local_files_only
         )
-    except ImportError:
+    except (ImportError, ValueError, KeyError, OSError):
         compat = Path(target) / "tokenizer-compat"
         if compat.is_dir():
             return AutoTokenizer.from_pretrained(

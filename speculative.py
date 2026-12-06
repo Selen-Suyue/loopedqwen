@@ -103,7 +103,7 @@ def restore_cache(cache: Sequence[Any], snapshot: Sequence[Tuple]) -> None:
                     c.pooled_f32_t = None
             elif c.kv.offset > saved_offset:
                 c.trim(c.kv.offset - saved_offset)
-                c.pooled_len = min(int(c.pooled_len), int(saved_pooled))
+                c.pooled_len = int(saved_offset) // max(1, int(c.ratio))
             elif c.kv.offset < saved_offset:
                 raise ValueError(
                     f"cannot roll QSACache forward from {c.kv.offset} to {saved_offset}"
