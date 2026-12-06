@@ -685,7 +685,7 @@ sync_hf_dir "runs/qwen4_35b_v41/eval_6arm" "{args.hf_out_prefix}/runs/eval_6arm"
 """ if has_stock_immediate else ""
 
         sft_block = (
-            """echo "================ STAGE 2B (v2.0): Pure Zero-LoRA 200-Step High-LR Bridge SFT (lora_rank=0, gate_lr=5e-3, lam_stop=0.25, prog_w=0.15) ================"
+            """echo "================ STAGE 2B (v2.1): Pure Zero-LoRA 140-Step High-LR Bridge SFT (lora_rank=0, anchor_dropout=0, lam_kl=0.05, lam_stop=0.25, prog_w=0.15) ================"
 mkdir -p runs/qwen4_35b_v41/stage2_sft runs/qwen4_35b_v41/hibana_sidecars runs/qwen4_35b_v41/sushi_sidecars
 PYTHONPATH="/workspace/loopedqwen-next/src:/workspace/loopedqwen-next:${PYTHONPATH:-}" \\
 /opt/vllm/bin/vllm-python -u /workspace/loopedqwen-next/scripts/train_fp8_sft.py \\
@@ -695,13 +695,13 @@ PYTHONPATH="/workspace/loopedqwen-next/src:/workspace/loopedqwen-next:${PYTHONPA
   --core-start 12 --core-end 28 \\
   --mixer-layers 15,19,23,27 --mixer-source core_exit \\
   --lora-rank 0 --coda-lora-layers 0 --gate-lora-rank 0 \\
-  --delta-rms-match --steps 200 \\
+  --delta-rms-match --steps 140 \\
   --pack-len 8192 --grad-accum 4 \\
-  --lr 5.0e-4 --lora-lr 0.0 --gate-lr-mult 10.0 --warmup-steps 20 \\
-  --anchor-dropout 0.20 --lam-kl 0.20 --lam-stop 0.25 --ret-frac 0.22 \\
+  --lr 5.0e-4 --lora-lr 0.0 --gate-lr-mult 10.0 --warmup-steps 15 \\
+  --anchor-dropout 0.0 --lam-kl 0.05 --lam-stop 0.25 --ret-frac 0.15 \\
   --prog-w-d1 0.15 --prog-m-d1 0.020 --prog-w-prev 0.15 --prog-m-prev 0.010 \\
   --train-passes 2,3 --pin-layers all \\
-  --eval-every 40 --abort-check-step 80 --abort-min-loop-gain 0.010"""
+  --eval-every 35 --abort-check-step 70 --abort-min-loop-gain 0.003"""
             if args.v2_zero_lora
             else """echo "================ STAGE 2B: Native PyTorch/Triton FP8 Open-Channel v4 SFT (L12..27, mixers 15/19/23/27, coda_lora=8 -> L36..39 frozen) ================"
 mkdir -p runs/qwen4_35b_v41/stage2_sft runs/qwen4_35b_v41/hibana_sidecars runs/qwen4_35b_v41/sushi_sidecars
