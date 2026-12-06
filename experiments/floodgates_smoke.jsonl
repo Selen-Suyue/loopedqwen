@@ -1,0 +1,18 @@
+{"id":"train-01","split":"train","prompt":"Write a Python function that merges overlapping closed integer intervals. Explain edge cases briefly."}
+{"id":"train-02","split":"train","prompt":"Implement a stable partition of a Python list by a predicate. Give time and space complexity."}
+{"id":"train-03","split":"train","prompt":"Explain why multiplying two row-major matrices with i-k-j loop order can be faster than i-j-k."}
+{"id":"train-04","split":"train","prompt":"Write a Python function to validate balanced parentheses, brackets, and braces. Include examples."}
+{"id":"train-05","split":"train","prompt":"A cache has capacity three and uses LRU replacement. Trace accesses A B C A D B and explain evictions."}
+{"id":"train-06","split":"train","prompt":"Implement a binary search for the first element greater than or equal to a target in a sorted array."}
+{"id":"train-07","split":"train","prompt":"Given positive integer n, derive a way to calculate the sum of the first n odd numbers and prove it."}
+{"id":"train-08","split":"train","prompt":"Write a Python function that computes the longest run of equal adjacent values and handles an empty list."}
+{"id":"train-09","split":"train","prompt":"Explain how to avoid race conditions when two threads increment a shared counter. Show pseudocode."}
+{"id":"train-10","split":"train","prompt":"Explain the effect of coalesced memory access in GPU kernels and give a simple indexing example."}
+{"id":"train-11","split":"train","prompt":"Implement a queue with two stacks and explain its amortized complexity."}
+{"id":"train-12","split":"train","prompt":"Given a weighted directed acyclic graph, explain how to compute shortest paths in topological order."}
+{"id":"eval-01","split":"eval","prompt":"Implement a Python function that finds the maximum sum of a contiguous subarray of exactly k elements."}
+{"id":"eval-02","split":"eval","prompt":"Explain how a tiled matrix transpose can reduce memory traffic and what happens with partial edge tiles."}
+{"id":"eval-03","split":"eval","prompt":"A circular buffer holds five values. Describe the invariant for head, tail, and size across wraparound."}
+{"id":"eval-04","split":"eval","prompt":"Write a Python function to find whether two sorted lists have any common element without allocating a set."}
+{"id":"eval-05","split":"eval","prompt":"Find all integer pairs (x,y) with x+y=17 and x*y=60, and explain the derivation."}
+{"id":"eval-06","split":"eval","prompt":"Implement a running median using two heaps; discuss balancing and duplicate values."}

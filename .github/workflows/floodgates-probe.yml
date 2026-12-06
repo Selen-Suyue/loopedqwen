@@ -1,0 +1,26 @@
+name: Floodgates probe CPU checks
+on:
+  pull_request:
+    paths:
+      - floodgates_protocol.py
+      - scripts/floodgates_experiment.py
+      - experiments/floodgates_smoke.jsonl
+      - .github/workflows/floodgates-probe.yml
+  push:
+    branches:
+      - experiments/floodgates-probe
+permissions:
+  contents: read
+jobs:
+  cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          python3 floodgates_protocol.py
+          python3 -m py_compile scripts/floodgates_experiment.py
+          python3 scripts/floodgates_experiment.py --help
+          python3 -c 'from scripts.floodgates_experiment import read_data; assert len(read_data("experiments/floodgates_smoke.jsonl")) == 18'
