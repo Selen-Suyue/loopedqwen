@@ -80,7 +80,7 @@ def create_qwen4_pod(
         "input": {
             "cloudType": cloud_type,
             "gpuCount": 1,
-            "volumeInGb": 220,
+            "volumeInGb": 260,
             "containerDiskInGb": 50,
             "minVcpuCount": 8,
             "minMemoryInGb": 96,
@@ -105,6 +105,7 @@ def main() -> None:
     ap.add_argument("--hf-out-prefix", default="qwen4_35b_v41")
     ap.add_argument("--hf-data-prefix", default="qwen4_35b_v41", help="HF prefix to pull pre-distilled zero-contamination traces from when --skip-distill is set")
     ap.add_argument("--v2-zero-lora", action="store_true", help="v2.0 pure zero-LoRA 200-step high-LR bridge recipe (lora_rank=0, lr=5e-4, gate_lr_mult=10, lam_stop=0.25, prog_w=0.15)")
+    ap.add_argument("--v22-hard-frontier", action="store_true", help="v2.2 hard-frontier distillation (OpenR1-Math + Codeforces <=2023) + 200-step zero-LoRA SFT (elide_prob=0, max_seq_len=12288)")
     ap.add_argument("--n-code", type=int, default=1800)
     ap.add_argument("--n-bugfix", type=int, default=1100)
     ap.add_argument("--n-math", type=int, default=1000)
@@ -607,6 +608,37 @@ for idx, lyr in enumerate(layers):
 """
 
         distill_block = "" if args.eval_only else (f"""
+echo "================ STAGE 1 (v2.2 HARD FRONTIER): Distilling OpenR1-Math + Codeforces <=2023 On-Policy Traces ================"
+python3 -c "
+import shutil
+from pathlib import Path
+from huggingface_hub import hf_hub_download
+Path('data/qwen4_35b_traces').mkdir(parents=True, exist_ok=True)
+p = hf_hub_download(repo_id='{args.hf_staging_repo}', filename='{args.hf_data_prefix}/data/sft_verified_qwen4_35b.jsonl')
+shutil.copy2(p, 'data/qwen4_35b_traces/sft_verified_qwen4_35b.jsonl')
+print('[v22-restore] Restored existing 4,298 base traces for balanced merge!')
+try:
+    p2 = hf_hub_download(repo_id='{args.hf_staging_repo}', filename='{args.hf_out_prefix}/data/sft_hard_frontier_qwen4_35b.jsonl')
+    shutil.copy2(p2, 'data/qwen4_35b_traces/sft_hard_frontier_qwen4_35b.jsonl')
+    print('[v22-restore] Resuming partial hard-frontier trace file from HF!')
+except Exception:
+    pass
+"
+/opt/vllm/bin/vllm-python -u scripts/distill_qwen4_hard_frontier.py \\
+  --model "{args.hf_model}" \\
+  --eval-cache runs/qwen4_35b_v41/eval_6arm/_bench_cache \\
+  --out data/qwen4_35b_traces/sft_hard_frontier_qwen4_35b.jsonl \\
+  --existing-traces data/qwen4_35b_traces/sft_verified_qwen4_35b.jsonl \\
+  --merged-out data/qwen4_35b_traces/sft_v22_hard_merged.jsonl \\
+  --n-math 1600 \\
+  --n-codeforces 1600 \\
+  --k-think 3 \\
+  --max-think-tokens 10240 \\
+  --batch-size 128 \\
+  --hf-sync-repo "{args.hf_staging_repo}" \\
+  --hf-sync-path "{args.hf_out_prefix}/data/sft_hard_frontier_qwen4_35b.jsonl"
+sync_hf_dir "data/qwen4_35b_traces" "{args.hf_out_prefix}/data"
+""" if args.v22_hard_frontier else (f"""
 echo "================ STAGE 1 (RESTORE): Restoring 4,298 Verified Qwen4-35B Traces from HF ================"
 python3 -c "
 import shutil
@@ -663,7 +695,7 @@ print(f'[ZERO-CONTAMINATION-QWEN4-TRACES PASS] kept={{len(kept)}}, dropped={{dro
 assert len(kept) >= 400, f'Too few verified Qwen4 traces: {{len(kept)}}'
 "
 sync_hf_dir "data/qwen4_35b_traces" "{args.hf_out_prefix}/data"
-""")
+"""))
 
         req_arms_list = [x.strip() for x in args.only_arms.split(",") if x.strip()]
         has_stock_immediate = bool(args.eval_only and args.wait_for_hf_ckpt and "stock_t1" in req_arms_list)
@@ -685,7 +717,25 @@ sync_hf_dir "runs/qwen4_35b_v41/eval_6arm" "{args.hf_out_prefix}/runs/eval_6arm"
 """ if has_stock_immediate else ""
 
         sft_block = (
-            """echo "================ STAGE 2B (v2.1): Pure Zero-LoRA 140-Step High-LR Bridge SFT (lora_rank=0, anchor_dropout=0, lam_kl=0.05, lam_stop=0.25, prog_w=0.15) ================"
+            """echo "================ STAGE 2B (v2.2 HARD FRONTIER): Pure Zero-LoRA 200-Step High-LR Bridge SFT (lora_rank=0, anchor_dropout=0, lam_kl=0.05, lam_stop=0.25, prog_w=0.15) ================"
+mkdir -p runs/qwen4_35b_v41/stage2_sft runs/qwen4_35b_v41/hibana_sidecars runs/qwen4_35b_v41/sushi_sidecars
+PYTHONPATH="/workspace/loopedqwen-next/src:/workspace/loopedqwen-next:${PYTHONPATH:-}" \\
+/opt/vllm/bin/vllm-python -u /workspace/loopedqwen-next/scripts/train_fp8_sft.py \\
+  --model-path "$MODEL_SNAP" \\
+  --anchor-store /workspace/anchors_qwen4_b12 \\
+  --out-dir runs/qwen4_35b_v41/stage2_sft \\
+  --core-start 12 --core-end 28 \\
+  --mixer-layers 15,19,23,27 --mixer-source core_exit \\
+  --lora-rank 0 --coda-lora-layers 0 --gate-lora-rank 0 \\
+  --delta-rms-match --steps 200 \\
+  --pack-len 8192 --grad-accum 4 \\
+  --lr 5.0e-4 --lora-lr 0.0 --gate-lr-mult 10.0 --warmup-steps 20 \\
+  --anchor-dropout 0.0 --lam-kl 0.05 --lam-stop 0.25 --ret-frac 0.15 \\
+  --prog-w-d1 0.15 --prog-m-d1 0.020 --prog-w-prev 0.15 --prog-m-prev 0.010 \\
+  --train-passes 2,3 --pin-layers all \\
+  --eval-every 40 --abort-check-step 80 --abort-min-loop-gain 0.005"""
+            if args.v22_hard_frontier
+            else """echo "================ STAGE 2B (v2.1): Pure Zero-LoRA 140-Step High-LR Bridge SFT (lora_rank=0, anchor_dropout=0, lam_kl=0.05, lam_stop=0.25, prog_w=0.15) ================"
 mkdir -p runs/qwen4_35b_v41/stage2_sft runs/qwen4_35b_v41/hibana_sidecars runs/qwen4_35b_v41/sushi_sidecars
 PYTHONPATH="/workspace/loopedqwen-next/src:/workspace/loopedqwen-next:${PYTHONPATH:-}" \\
 /opt/vllm/bin/vllm-python -u /workspace/loopedqwen-next/scripts/train_fp8_sft.py \\
@@ -764,9 +814,9 @@ echo "[q4-snap] Resolved {args.hf_model} -> $MODEL_SNAP"
 
 /opt/vllm/bin/vllm-python -u scripts/build_qwen4_anchor_rows.py \\
   --model-path "$MODEL_SNAP" \\
-  --traces-jsonl data/qwen4_35b_traces/sft_verified_qwen4_35b.jsonl \\
+  --traces-jsonl {"data/qwen4_35b_traces/sft_v22_hard_merged.jsonl" if args.v22_hard_frontier else "data/qwen4_35b_traces/sft_verified_qwen4_35b.jsonl"} \\
   --out-jsonl /workspace/qwen4_35b_rows.jsonl \\
-  --max-seq-len 8192
+  {"--max-think 3600 --max-direct 350 --n-val 80 --n-ret 350 --elide-prob 0.0 --max-seq-len 12288" if args.v22_hard_frontier else "--max-seq-len 8192"}
 
 PYTHONPATH="/workspace/loopedqwen-next/src:/workspace/loopedqwen-next:${{PYTHONPATH:-}}" \\
 /opt/vllm/bin/vllm-python -u /workspace/loopedqwen-next/scripts/produce_fp8_anchors.py \\
@@ -774,7 +824,7 @@ PYTHONPATH="/workspace/loopedqwen-next/src:/workspace/loopedqwen-next:${{PYTHONP
   --rows-jsonl /workspace/qwen4_35b_rows.jsonl \\
   --anchor-store /workspace/anchors_qwen4_b12 \\
   --core-start 12 \\
-  --max-seq-len 8192
+  --max-seq-len {12288 if args.v22_hard_frontier else 8192}
 
 {sft_block}
 
