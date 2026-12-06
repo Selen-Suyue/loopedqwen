@@ -103,6 +103,8 @@ def main() -> None:
     ap.add_argument("--hf-model", default="Qwen/Qwen4-35B-A3B-FP8")
     ap.add_argument("--hf-staging-repo", default="sliderforthewin/loopedqwen-v3-staging")
     ap.add_argument("--hf-out-prefix", default="qwen4_35b_v41")
+    ap.add_argument("--hf-data-prefix", default="qwen4_35b_v41", help="HF prefix to pull pre-distilled zero-contamination traces from when --skip-distill is set")
+    ap.add_argument("--v2-zero-lora", action="store_true", help="v2.0 pure zero-LoRA 200-step high-LR bridge recipe (lora_rank=0, lr=5e-4, gate_lr_mult=10, lam_stop=0.25, prog_w=0.15)")
     ap.add_argument("--n-code", type=int, default=1800)
     ap.add_argument("--n-bugfix", type=int, default=1100)
     ap.add_argument("--n-math", type=int, default=1000)
@@ -610,7 +612,7 @@ python3 -c "
 import shutil
 from pathlib import Path
 from huggingface_hub import hf_hub_download
-p = hf_hub_download(repo_id='{args.hf_staging_repo}', filename='{args.hf_out_prefix}/data/sft_verified_qwen4_35b.jsonl')
+p = hf_hub_download(repo_id='{args.hf_staging_repo}', filename='{args.hf_data_prefix}/data/sft_verified_qwen4_35b.jsonl')
 dst = Path('data/qwen4_35b_traces/sft_verified_qwen4_35b.jsonl')
 dst.parent.mkdir(parents=True, exist_ok=True)
 shutil.copy2(p, dst)
@@ -625,7 +627,7 @@ import shutil
 from pathlib import Path
 from huggingface_hub import hf_hub_download
 try:
-    p = hf_hub_download(repo_id='{args.hf_staging_repo}', filename='{args.hf_out_prefix}/data/sft_verified_qwen4_35b.jsonl')
+    p = hf_hub_download(repo_id='{args.hf_staging_repo}', filename='{args.hf_data_prefix}/data/sft_verified_qwen4_35b.jsonl')
     Path('data/qwen4_35b_traces').mkdir(parents=True, exist_ok=True)
     shutil.copy2(p, 'data/qwen4_35b_traces/sft_verified_qwen4_35b.jsonl')
     print('[presync-traces] Restored existing partial/complete Qwen4 trace file!')
@@ -682,6 +684,43 @@ export VLLM_EVAL_HF_SYNC_PREFIX="{args.hf_out_prefix}"
 sync_hf_dir "runs/qwen4_35b_v41/eval_6arm" "{args.hf_out_prefix}/runs/eval_6arm"
 """ if has_stock_immediate else ""
 
+        sft_block = (
+            """echo "================ STAGE 2B (v2.0): Pure Zero-LoRA 200-Step High-LR Bridge SFT (lora_rank=0, gate_lr=5e-3, lam_stop=0.25, prog_w=0.15) ================"
+mkdir -p runs/qwen4_35b_v41/stage2_sft runs/qwen4_35b_v41/hibana_sidecars runs/qwen4_35b_v41/sushi_sidecars
+PYTHONPATH="/workspace/loopedqwen-next/src:/workspace/loopedqwen-next:${PYTHONPATH:-}" \\
+/opt/vllm/bin/vllm-python -u /workspace/loopedqwen-next/scripts/train_fp8_sft.py \\
+  --model-path "$MODEL_SNAP" \\
+  --anchor-store /workspace/anchors_qwen4_b12 \\
+  --out-dir runs/qwen4_35b_v41/stage2_sft \\
+  --core-start 12 --core-end 28 \\
+  --mixer-layers 15,19,23,27 --mixer-source core_exit \\
+  --lora-rank 0 --coda-lora-layers 0 --gate-lora-rank 0 \\
+  --delta-rms-match --steps 200 \\
+  --pack-len 8192 --grad-accum 4 \\
+  --lr 5.0e-4 --lora-lr 0.0 --gate-lr-mult 10.0 --warmup-steps 20 \\
+  --anchor-dropout 0.20 --lam-kl 0.20 --lam-stop 0.25 --ret-frac 0.22 \\
+  --prog-w-d1 0.15 --prog-m-d1 0.020 --prog-w-prev 0.15 --prog-m-prev 0.010 \\
+  --train-passes 2,3 --pin-layers all \\
+  --eval-every 40 --abort-check-step 80 --abort-min-loop-gain 0.010"""
+            if args.v2_zero_lora
+            else """echo "================ STAGE 2B: Native PyTorch/Triton FP8 Open-Channel v4 SFT (L12..27, mixers 15/19/23/27, coda_lora=8 -> L36..39 frozen) ================"
+mkdir -p runs/qwen4_35b_v41/stage2_sft runs/qwen4_35b_v41/hibana_sidecars runs/qwen4_35b_v41/sushi_sidecars
+PYTHONPATH="/workspace/loopedqwen-next/src:/workspace/loopedqwen-next:${PYTHONPATH:-}" \\
+/opt/vllm/bin/vllm-python -u /workspace/loopedqwen-next/scripts/train_fp8_sft.py \\
+  --model-path "$MODEL_SNAP" \\
+  --anchor-store /workspace/anchors_qwen4_b12 \\
+  --out-dir runs/qwen4_35b_v41/stage2_sft \\
+  --core-start 12 --core-end 28 \\
+  --mixer-layers 15,19,23,27 --mixer-source core_exit \\
+  --coda-lora-layers 8 --gate-lora-rank 16 \\
+  --delta-rms-match --freeze-lora-steps 60 --steps 240 \\
+  --pack-len 8192 --grad-accum 4 \\
+  --lr 1.0e-4 --lora-lr 2.5e-5 --gate-lr-mult 12.0 --warmup-steps 15 \\
+  --anchor-dropout 0.20 --lam-kl 0.18 --lam-stop 0.04 --ret-frac 0.22 \\
+  --train-passes 2,3 --pin-layers all \\
+  --eval-every 40 --abort-check-step 60 --abort-min-loop-gain 0.001"""
+        )
+
         train_block = (f"""
 {stock_immediate_block}
 if [ -n "{post_ckpt_arms}" ]; then
@@ -737,22 +776,7 @@ PYTHONPATH="/workspace/loopedqwen-next/src:/workspace/loopedqwen-next:${{PYTHONP
   --core-start 12 \\
   --max-seq-len 8192
 
-echo "================ STAGE 2B: Native PyTorch/Triton FP8 Open-Channel v4 SFT (L12..27, mixers 15/19/23/27, coda_lora=8 -> L36..39 frozen) ================"
-mkdir -p runs/qwen4_35b_v41/stage2_sft runs/qwen4_35b_v41/hibana_sidecars
-PYTHONPATH="/workspace/loopedqwen-next/src:/workspace/loopedqwen-next:${{PYTHONPATH:-}}" \\
-/opt/vllm/bin/vllm-python -u /workspace/loopedqwen-next/scripts/train_fp8_sft.py \\
-  --model-path "$MODEL_SNAP" \\
-  --anchor-store /workspace/anchors_qwen4_b12 \\
-  --out-dir runs/qwen4_35b_v41/stage2_sft \\
-  --core-start 12 --core-end 28 \\
-  --mixer-layers 15,19,23,27 --mixer-source core_exit \\
-  --coda-lora-layers 8 --gate-lora-rank 16 \\
-  --delta-rms-match --freeze-lora-steps 60 --steps 240 \\
-  --pack-len 8192 --grad-accum 4 \\
-  --lr 1.0e-4 --lora-lr 2.5e-5 --gate-lr-mult 12.0 --warmup-steps 15 \\
-  --anchor-dropout 0.20 --lam-kl 0.18 --lam-stop 0.04 --ret-frac 0.22 \\
-  --train-passes 2,3 --pin-layers all \\
-  --eval-every 40 --abort-check-step 60 --abort-min-loop-gain 0.001
+{sft_block}
 
 if [ -f runs/qwen4_35b_v41/stage2_sft/ckpt_best_alesha_v3.safetensors ]; then
   Q4_SFT_BEST="runs/qwen4_35b_v41/stage2_sft/ckpt_best_alesha_v3.safetensors"
@@ -762,7 +786,7 @@ else
   Q4_BEST_V1="runs/qwen4_35b_v41/stage2_sft/ckpt_final.safetensors"
 fi
 
-echo "================ STAGE 3: Exporting & Verifying Day-0 Hibana v4 Sidecars (qwen4_35b_t2 & qwen4_35b_t3) ================"
+echo "================ STAGE 3: Exporting & Verifying Day-0 Hibana v4 + Sushi Sidecars (t2 & t3) ================"
 for TP in 2 3; do
   PYTHONPATH="/workspace/loopedqwen-next/src:/workspace/loopedqwen-next:${{PYTHONPATH:-}}" \\
   /opt/vllm/bin/vllm-python /workspace/loopedqwen-next/scripts/export_mlx_serve_loop.py \\
@@ -770,12 +794,24 @@ for TP in 2 3; do
     --out-dir "runs/qwen4_35b_v41/hibana_sidecars/qwen4_35b_t${{TP}}" \\
     --num-passes "$TP" \\
     --cd-omega 0.0 \\
-    --cd-ref first
+    --cd-ref first \\
+    --strip-zero-loras
   python3 /workspace/loopedqwen-next/scripts/check_loop_sidecar.py "runs/qwen4_35b_v41/hibana_sidecars/qwen4_35b_t${{TP}}"
+  PYTHONPATH="/workspace/loopedqwen-next/src:/workspace/loopedqwen-next:${{PYTHONPATH:-}}" \\
+  /opt/vllm/bin/vllm-python /workspace/loopedqwen-next/scripts/export_mlx_serve_loop.py \\
+    --ckpt "$Q4_BEST_V1" \\
+    --out-dir "runs/qwen4_35b_v41/sushi_sidecars/qwen4_35b_t${{TP}}" \\
+    --num-passes "$TP" \\
+    --cd-omega 0.0 \\
+    --cd-ref first \\
+    --sushi-compat \\
+    --strip-zero-loras
+  python3 /workspace/loopedqwen-next/scripts/check_loop_sidecar.py "runs/qwen4_35b_v41/sushi_sidecars/qwen4_35b_t${{TP}}"
 done
 
 sync_hf_dir "runs/qwen4_35b_v41/stage2_sft" "{args.hf_out_prefix}/runs/stage2_sft"
 sync_hf_dir "runs/qwen4_35b_v41/hibana_sidecars" "{args.hf_out_prefix}/runs/hibana_sidecars"
+sync_hf_dir "runs/qwen4_35b_v41/sushi_sidecars" "{args.hf_out_prefix}/runs/sushi_sidecars"
 rm -rf /workspace/anchors_qwen4_b12 /workspace/qwen4_35b_rows.jsonl
 """)
 
