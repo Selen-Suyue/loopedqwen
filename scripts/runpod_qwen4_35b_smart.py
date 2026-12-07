@@ -720,8 +720,9 @@ sync_hf_dir "data/qwen4_35b_traces" "{args.hf_out_prefix}/data"
         req_arms_list = [x.strip() for x in args.only_arms.split(",") if x.strip()]
         imm_set = {"stock_t1", "stock_low_t1"}
         imm_arms = ",".join(x for x in req_arms_list if x in imm_set)
-        has_stock_immediate = bool(args.eval_only and args.wait_for_hf_ckpt and imm_arms)
-        post_ckpt_arms = ",".join(x for x in req_arms_list if x not in imm_set) if has_stock_immediate else args.only_arms
+        non_imm_arms = ",".join(x for x in req_arms_list if x not in imm_set)
+        has_stock_immediate = bool(args.eval_only and imm_arms and (args.wait_for_hf_ckpt or not non_imm_arms))
+        post_ckpt_arms = non_imm_arms if has_stock_immediate else args.only_arms
 
         stock_immediate_block = f"""
 echo "================ STAGE 4A (IMMEDIATE PARALLEL): Scoring {imm_arms} across all 8 suites while SFT finishes ================"
