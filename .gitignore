@@ -10,6 +10,7 @@
 !/install_mac.sh
 !/install_cuda.sh
 !/requirements.txt
+!/fast_slow_qwen4.py
 !/looped_qwen38.py
 !/looped_qwen38_flash.py
 !/looped_head_optim.py
