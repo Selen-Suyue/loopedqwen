@@ -1213,6 +1213,10 @@ def _build_qwen4_loop_classes(
                 self.model.loop_cfg.core_end,
             )
             self.model.load_loop_adapters()
+            from .fast_slow_ext import maybe_attach_fast_slow_gear
+            n_fs = maybe_attach_fast_slow_gear(self.model)
+            if n_fs > 0:
+                logger.info("Attached Fast-Slow Routed-MoE bypass on %d layers", n_fs)
             for name, _ in self.named_parameters():
                 full_name = f"{prefix}{name}"
                 if full_name not in loaded:

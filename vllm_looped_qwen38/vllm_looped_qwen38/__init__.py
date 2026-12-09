@@ -18,7 +18,8 @@ def register() -> None:
     # so single-pass `control_t1` (`d=1`) and looped (`T=2`, `T=3`) never collide on cached AOT graphs.
     ctrl = os.environ.get("VLLM_LOOPED_CONTROL_T1", "0").strip().lower() in ("1", "true", "yes")
     num_p = "1" if ctrl else os.environ.get("VLLM_LOOPED_NUM_PASSES", "auto").strip()
-    topo_tag = f"loop_T{num_p}_ctrl{int(ctrl)}"
+    fs_gear = os.environ.get("VLLM_FAST_SLOW_GEAR", "").strip().lower()
+    topo_tag = f"loop_T{num_p}_ctrl{int(ctrl)}" + (f"_fs_{fs_gear}" if fs_gear else "")
     base_cache = os.path.expanduser(os.environ.get("VLLM_CACHE_ROOT", "~/.cache/vllm"))
     if topo_tag not in base_cache:
         os.environ["VLLM_CACHE_ROOT"] = os.path.join(base_cache, topo_tag)
